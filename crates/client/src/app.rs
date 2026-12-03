@@ -1,0 +1,2220 @@
+//! Scenes, input handling and the match view.
+
+use crate::{fx, scheme, table};
+use crate::art::*;
+use crate::audio::{Audio, Sfx};
+use crate::net::{self, NetState};
+use crate::theme::{self, Ambient, Theme};
+use crate::ui::*;
+use crate::console::{self, Assets};
+use crate::world3d::{self, Cam, Fx3, Mb, Side, View};
+use battleship_core::{
+    ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RuleSet, Rng,
+    ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon,
+};
+use macroquad::prelude::*;
+use macroquad::rand::gen_range;
+use std::collections::HashMap;
+
+const LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scene {
+    Splash,
+    Menu,
+    ModePick { host: bool },
+    Join,
+    Backgrounds,
+    Settings,
+    Connecting,
+    Match,
+}
+
+#[derive(Clone, Copy)]
+struct Mark {
+    hit: bool,
+    born: f64,
+}
+
+struct Proj {
+    shot: u32,
+    by_you: bool,
+    ship: Option<u8>,
+    target: Coord,
+    born: f64,
+    delay: f32,
+    dur: f32,
+    sky_x: f32,
+    last_smoke: f64,
+}
+
+struct Deco {
+    from: Vec2,
+    to: Vec2,
+    born: f64,
+    dur: f32,
+    landed: bool,
+}
+
+struct Match {
+    rules: RuleSet,
+    code: String,
+    phase: Phase,
+    fleet: Vec<ShipView>,
+    enemy_marks: HashMap<Coord, Mark>,
+    own_marks: HashMap<Coord, Mark>,
+    enemy_sunk: Vec<ShipReveal>,
+    enemy_reveal: Vec<ShipReveal>,
+    my_turn: bool,
+    busy: bool,
+    opp_ready: bool,
+    opp_left: bool,
+    ready_sent: bool,
+    sel: Option<u8>,
+    reticle: Option<Coord>,
+    projs: Vec<Proj>,
+    shake: f32,
+    banner: Option<(String, f64, Color)>,
+    won: Option<bool>,
+    /// Queued shots (ship id, target), at most two.
+    queue: Vec<(u8, Coord)>,
+    placing: [Option<(Coord, Orient)>; 5],
+    held: Option<(u8, Orient)>,
+    grab: i8,
+    pickup: Option<(u8, Coord, Coord, Orient)>,
+    ghost: Option<Coord>,
+    last_orient: Orient,
+}
+
+impl Match {
+    fn new(rules: RuleSet, code: String) -> Self {
+        Self {
+            rules,
+            code,
+            phase: Phase::Waiting,
+            fleet: vec![],
+            enemy_marks: HashMap::new(),
+            own_marks: HashMap::new(),
+            enemy_sunk: vec![],
+            enemy_reveal: vec![],
+            my_turn: false,
+            busy: false,
+            opp_ready: false,
+            opp_left: false,
+            ready_sent: false,
+            sel: None,
+            reticle: None,
+            projs: vec![],
+            shake: 0.0,
+            banner: None,
+            won: None,
+            queue: vec![],
+            placing: [None; 5],
+            held: None,
+            grab: 0,
+            pickup: None,
+            ghost: None,
+            last_orient: Orient::H,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoardRect {
+    x: f32,
+    y: f32,
+    size: f32,
+    hdr: f32,
+    lab: f32,
+    cell: f32,
+    origin: Vec2,
+}
+
+impl BoardRect {
+    fn new(x: f32, y: f32, size: f32) -> Self {
+        let hdr = size * 0.07;
+        let lab = size * 0.065;
+        let cell = (size - lab) / 10.0;
+        Self { x, y, size, hdr, lab, cell, origin: vec2(x + lab, y + hdr + lab) }
+    }
+    fn full(&self) -> Rect {
+        Rect::new(self.x, self.y, self.size, self.size + self.hdr)
+    }
+    fn grid(&self) -> Rect {
+        Rect::new(self.origin.x, self.origin.y, self.cell * 10.0, self.cell * 10.0)
+    }
+    fn corner(&self, c: Coord) -> Vec2 {
+        self.origin + vec2(c.x as f32 * self.cell, c.y as f32 * self.cell)
+    }
+    fn center(&self, c: Coord) -> Vec2 {
+        self.corner(c) + vec2(self.cell, self.cell) * 0.5
+    }
+    fn cell_at(&self, p: Vec2) -> Option<Coord> {
+        let g = self.grid();
+        if !g.contains(p) {
+            return None;
+        }
+        Some(Coord::new(((p.x - g.x) / self.cell) as i8, ((p.y - g.y) / self.cell) as i8))
+    }
+}
+
+struct Layout {
+    cam: Cam,
+    hud: Rect,
+    top_h: f32,
+}
+
+pub struct App {
+    scene: Scene,
+    inp: Input,
+    theme: usize,
+    amb: Ambient,
+    fx: Fx,
+    audio: Audio,
+    time: f64,
+    shake_off: Vec2,
+    m: Option<Match>,
+    toast: Option<(String, f64)>,
+    offset: i64,
+    join_code: String,
+    conn_active: bool,
+    connect_started: f64,
+    deco: Vec<Deco>,
+    next_deco: f64,
+    view: View,
+    view_prev: View,
+    view_t0: f64,
+    fx3: Fx3,
+    // settings
+    grid: bool,
+    /// Raised 3D hole rims and ridges on the console boards; off for slower tablets.
+    detail: bool,
+    /// The console colours changed; repaint its textures at the start of the next frame.
+    repaint: bool,
+    /// Smoothed needle positions: enemy hull, own hull, accuracy, readiness.
+    gauges: [f32; 4],
+    needle_speed: [f32; 4],
+    realistic: bool,
+    direct: bool,
+    queueing: bool,
+    settings_open: bool,
+    // user camera
+    zoom: f32,
+    pan: Vec2,
+    pan_mode: bool,
+    last_pinch: Option<(f32, Vec2)>,
+    prev_pos: Vec2,
+    multi_touch: bool,
+    ctrl_rect: Rect,
+    assets: Option<Assets>,
+    console: bool,
+    yaw: f32,
+    pitch_off: f32,
+    strip_letter: bool,
+}
+
+fn ui_k() -> f32 {
+    (screen_width().min(screen_height()) / 640.0).clamp(0.85, 1.7)
+}
+
+fn weapon_cells(w: Weapon) -> &'static [(i8, i8)] {
+    w.offsets()
+}
+
+impl App {
+    pub fn new() -> Self {
+        macroquad::rand::srand((get_time() * 1e6) as u64 ^ 0xB47713);
+        let theme = net::store_get(net::KEY_THEME).map(|v| v as usize % theme::COUNT).unwrap_or(0);
+        let sound = net::store_get(net::KEY_SOUND).map(|v| v != 0).unwrap_or(true);
+        Self {
+            scene: Scene::Splash,
+            inp: Input::default(),
+            theme,
+            amb: Ambient::new(),
+            fx: Fx::default(),
+            audio: Audio::new(sound),
+            time: 0.0,
+            shake_off: Vec2::ZERO,
+            m: None,
+            toast: None,
+            offset: 0,
+            join_code: String::new(),
+            conn_active: false,
+            connect_started: 0.0,
+            deco: vec![],
+            next_deco: 1.0,
+            view: View::Overview,
+            view_prev: View::Overview,
+            view_t0: -10.0,
+            fx3: Fx3::default(),
+            grid: net::store_get(net::KEY_GRID).map(|v| v != 0).unwrap_or(true),
+            detail: net::store_get(net::KEY_DETAIL).map(|v| v != 0).unwrap_or(true),
+            gauges: [0.0; 4],
+            needle_speed: [0.0; 4],
+            repaint: {
+                scheme::set_ship(net::store_get(net::KEY_SKIN).unwrap_or(0).max(0) as usize);
+                scheme::set(net::store_get(net::KEY_SCHEME).unwrap_or(0).max(0) as usize);
+                false
+            },
+            realistic: net::store_get(net::KEY_COMIC).map(|v| v == 0).unwrap_or(true),
+            direct: net::store_get(net::KEY_DIRECT).map(|v| v != 0).unwrap_or(false),
+            queueing: net::store_get(net::KEY_QUEUE).map(|v| v != 0).unwrap_or(true),
+            settings_open: false,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            pan_mode: false,
+            last_pinch: None,
+            prev_pos: Vec2::ZERO,
+            multi_touch: false,
+            ctrl_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            assets: None,
+            console: net::store_get(net::KEY_BOARD).map(|v| v != 0).unwrap_or(true),
+            yaw: 0.0,
+            pitch_off: 0.0,
+            strip_letter: true,
+        }
+    }
+
+    fn srv_now(&self) -> u64 {
+        ((self.time * 1000.0) as i64 + self.offset).max(0) as u64
+    }
+
+    fn toast(&mut self, s: &str) {
+        self.toast = Some((s.to_string(), self.time));
+    }
+
+    fn th(&self) -> Theme {
+        theme::theme(self.theme)
+    }
+
+    // ---------------------------------------------------------------- frame
+
+    pub async fn frame(&mut self) {
+        world3d::set_hd(self.detail);
+        if std::mem::take(&mut self.repaint) {
+            self.assets = None;
+        }
+        if self.assets.is_none() {
+            self.assets = Some(Assets::new());
+        }
+        let dt = get_frame_time().min(0.05);
+        self.time = get_time();
+        self.inp = Input::poll(&self.inp);
+        self.audio.pump();
+
+        for pk in net::poll() {
+            self.on_packet(pk);
+        }
+        if self.conn_active && net::state() == NetState::Closed {
+            self.conn_active = false;
+            if matches!(self.scene, Scene::Connecting | Scene::Match) {
+                self.toast("Connection lost");
+                self.scene = Scene::Menu;
+                self.m = None;
+            }
+        }
+        if self.scene == Scene::Connecting && self.time - self.connect_started > 10.0 {
+            net::close();
+            self.conn_active = false;
+            self.toast("Couldn't reach the server");
+            self.scene = Scene::Menu;
+        }
+
+        let sh = self.m.as_ref().map(|m| m.shake).unwrap_or(0.0);
+        self.shake_off = if sh > 0.01 { vec2(gen_range(-1.0, 1.0), gen_range(-1.0, 1.0)) * sh * 2.25 } else { Vec2::ZERO };
+        if let Some(m) = self.m.as_mut() {
+            m.shake = (m.shake - dt * 2.4).max(0.0);
+        }
+
+        let tap = if self.inp.pressed && self.scene != Scene::Match { Some(self.inp.pos) } else { None };
+        self.amb.update(dt, self.theme, tap, &mut self.fx);
+        let in_battle = self.scene == Scene::Match
+            && self.m.as_ref().map(|m| matches!(m.phase, Phase::Placement | Phase::Battle | Phase::Over { .. })).unwrap_or(false);
+        if !in_battle {
+            self.amb.draw(self.theme, self.time as f32);
+        }
+        if self.scene == Scene::Match {
+            self.update_match_fx(dt);
+            self.update_gauges(dt);
+        }
+        self.fx.update(dt);
+        self.fx3.update(dt);
+
+        let th = self.th();
+        match self.scene {
+            Scene::Splash => self.splash(&th),
+            Scene::Menu => self.menu(&th),
+            Scene::ModePick { host } => self.mode_pick(&th, host),
+            Scene::Join => self.join(&th),
+            Scene::Backgrounds => self.backgrounds(&th),
+            Scene::Settings => self.settings_scene(&th),
+            Scene::Connecting => self.connecting(&th),
+            Scene::Match => self.match_scene(&th),
+        }
+        self.fx.draw();
+        self.draw_toast();
+    }
+
+    fn draw_toast(&mut self) {
+        if let Some((s, t0)) = &self.toast {
+            let age = (self.time - t0) as f32;
+            if age > 3.2 {
+                self.toast = None;
+                return;
+            }
+            let k = ui_k();
+            let size = 22.0 * k;
+            let d = measure_text(s, None, size as u16, 1.0);
+            let (w, h) = (d.width + 40.0 * k, 46.0 * k);
+            let x = (screen_width() - w) / 2.0;
+            let y = screen_height() - h - 24.0 * k - (1.0 - (age * 6.0).min(1.0)) * 20.0;
+            fill_round(x, y, w, h, 14.0, Color::new(0.05, 0.05, 0.08, 0.92));
+            text_c(s, x + w / 2.0, y + h / 2.0, size, WHITE);
+        }
+    }
+
+    fn btn_style(&self, th: &Theme) -> Btn {
+        Btn { fill: lerp_c(th.accent, BLACK, 0.35), text: WHITE }
+    }
+
+    fn title(&self, th: &Theme, y: f32) {
+        let k = ui_k();
+        let w = screen_width();
+        let size = (w * 0.115).clamp(44.0, 120.0 * k);
+        text_c("BATTLESHIP", w / 2.0 + 3.0, y + 4.0, size, Color::new(0.0, 0.0, 0.0, 0.45));
+        text_c("BATTLESHIP", w / 2.0, y, size, th.text);
+        let bar = size * 0.05;
+        draw_rectangle(w / 2.0 - size * 2.2, y + size * 0.62, size * 4.4, bar, th.accent);
+    }
+
+    // --------------------------------------------------------------- scenes
+
+    fn splash(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        self.title(th, h * 0.36);
+        let pulse = 0.6 + 0.4 * (self.time as f32 * 3.0).sin();
+        text_c("TAP TO START", w / 2.0, h * 0.62, 34.0 * ui_k(), alpha(th.text, pulse));
+        text_c("Turn up the sound", w / 2.0, h * 0.62 + 40.0 * ui_k(), 20.0 * ui_k(), alpha(th.dim, 0.9));
+        if self.inp.released {
+            self.audio.start_loading();
+            self.scene = Scene::Menu;
+        }
+    }
+
+    fn menu(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        self.run_deco();
+        self.title(th, h * 0.17);
+        let bw = (w * 0.8).min(440.0 * k);
+        let bh = (h * 0.082).clamp(50.0, 78.0 * k);
+        let gap = bh * 0.28;
+        let mut y = h * 0.34;
+        let style = self.btn_style(th);
+        let x = (w - bw) / 2.0;
+        let mut next = None;
+        for (i, label) in ["Play vs Computer", "Host a Room", "Join a Room", "Backgrounds"].iter().enumerate() {
+            if button(&self.inp, Rect::new(x, y, bw, bh), label, true, &style, bh * 0.42) {
+                next = Some(i);
+            }
+            y += bh + gap;
+        }
+        if button(&self.inp, Rect::new(x, y, bw, bh), "Settings", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.38) {
+            self.audio.play(Sfx::Tap);
+            self.scene = Scene::Settings;
+        }
+        match next {
+            Some(0) => {
+                self.audio.play(Sfx::Tap);
+                self.scene = Scene::ModePick { host: false };
+            }
+            Some(1) => {
+                self.audio.play(Sfx::Tap);
+                self.scene = Scene::ModePick { host: true };
+            }
+            Some(2) => {
+                self.audio.play(Sfx::Tap);
+                self.join_code.clear();
+                self.scene = Scene::Join;
+            }
+            Some(3) => {
+                self.audio.play(Sfx::Tap);
+                self.scene = Scene::Backgrounds;
+            }
+            _ => {}
+        }
+    }
+
+    /// Toggle rows shared by the Settings screen and the in-game overlay.
+    fn settings_rows(&mut self, th: &Theme, x: f32, y0: f32, w: f32, row_h: f32) -> f32 {
+        let k = ui_k();
+        let inp = self.inp;
+        let two = screen_width() > screen_height();
+        let gap = 10.0 * k;
+        let (full, left) = (w, x);
+        let w = if two { (full - gap) / 2.0 } else { full };
+        let mut y = y0;
+        let rows: [(&str, &str, bool, &str, &str); 9] = [
+            ("Board", "Talking Battleship console, or open sea", self.console, "CONSOLE", "SEA"),
+            ("Sound", "Music and effects", self.audio.enabled, "ON", "OFF"),
+            ("Grid lines", "Targeting grid projected onto the water", self.grid, "ON", "OFF"),
+            ("Missiles", "Realistic missiles with full explosions", self.realistic, "REAL", "COMIC"),
+            ("Direct fire", "Select a ship, then tap the board to fire at once", self.direct, "ON", "OFF"),
+            ("Shot queue", "Queue up to 2 shots while waiting", self.queueing, "ON", "OFF"),
+            ("Graphics detail", "LOW: simpler ships and boards for slower tablets", self.detail, "HIGH", "LOW"),
+            ("Board skin", "Case, tape, water and grid colors", true, scheme::name(), ""),
+            ("Ship skin", "Paint job for the fleets", true, scheme::SHIP_SKINS[scheme::ship()], ""),
+        ];
+        for (i, (name, desc, on, t_on, t_off)) in rows.iter().enumerate() {
+            let (x, row) = if two { (left + (i / 5) as f32 * (w + gap), i % 5) } else { (left, i) };
+            y = y0 + row as f32 * (row_h + 7.0 * k);
+            fill_round(x, y, w, row_h, 12.0, Color::new(0.0, 0.0, 0.0, 0.34));
+            text_l(name, x + 16.0 * k, y + row_h * 0.34, (row_h * 0.36).min(26.0 * k), th.text);
+            let bw = (w * 0.26).max(90.0);
+            let mut small = (row_h * 0.22).clamp(10.0, 16.0 * k);
+            let room = w - bw - 40.0 * k;
+            let wide = measure_text(desc, None, small as u16, 1.0).width;
+            if wide > room {
+                small *= room / wide;
+            }
+            text_l(desc, x + 16.0 * k, y + row_h * 0.74, small, th.dim);
+            let r = Rect::new(x + w - bw - 12.0 * k, y + row_h * 0.15, bw, row_h * 0.7);
+            let fill = if *on { rgb(30, 140, 80) } else { rgb(90, 96, 108) };
+            if button(&inp, r, if *on { t_on } else { t_off }, true, &Btn { fill, text: WHITE }, r.h * 0.42) {
+                self.audio.play(Sfx::Tap);
+                match i {
+                    0 => {
+                        self.console = !self.console;
+                        net::store_set(net::KEY_BOARD, self.console as i32);
+                    }
+                    1 => {
+                        let v = !self.audio.enabled;
+                        self.audio.set_enabled(v);
+                        net::store_set(net::KEY_SOUND, v as i32);
+                    }
+                    2 => {
+                        self.grid = !self.grid;
+                        net::store_set(net::KEY_GRID, self.grid as i32);
+                    }
+                    3 => {
+                        self.realistic = !self.realistic;
+                        net::store_set(net::KEY_COMIC, (!self.realistic) as i32);
+                    }
+                    4 => {
+                        self.direct = !self.direct;
+                        net::store_set(net::KEY_DIRECT, self.direct as i32);
+                    }
+                    5 => {
+                        self.queueing = !self.queueing;
+                        net::store_set(net::KEY_QUEUE, self.queueing as i32);
+                    }
+                    6 => {
+                        self.detail = !self.detail;
+                        net::store_set(net::KEY_DETAIL, self.detail as i32);
+                    }
+                    8 => {
+                        scheme::set_ship(scheme::ship() + 1);
+                        net::store_set(net::KEY_SKIN, scheme::ship() as i32);
+                    }
+                    _ => {
+                        scheme::set(scheme::get() + 1);
+                        net::store_set(net::KEY_SCHEME, scheme::get() as i32);
+                        self.repaint = true;
+                    }
+                }
+            }
+                    }
+        y
+    }
+
+    fn settings_scene(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        text_c("Settings", w / 2.0, h * 0.09, 40.0 * k, th.text);
+        let two = w > h;
+        let pw = if two { (w * 0.95).min(1080.0 * k) } else { (w * 0.92).min(640.0 * k) };
+        let row_h = ((h * 0.62) / if two { 5.8 } else { 10.2 }).clamp(34.0, 80.0 * k);
+        let x = (w - pw) / 2.0;
+        self.settings_rows(th, x, h * 0.17, pw, row_h);
+        let bh = (h * 0.08).clamp(46.0, 66.0 * k);
+        if button(&self.inp, Rect::new((w - pw * 0.5) / 2.0, h - bh - 18.0 * k, pw * 0.5, bh), "Back", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.42) {
+            self.audio.play(Sfx::Tap);
+            self.scene = Scene::Menu;
+        }
+    }
+
+    /// Decorative bombs lobbing across the title screen.
+    fn run_deco(&mut self) {
+        let (w, h) = (screen_width(), screen_height());
+        if self.time > self.next_deco {
+            self.next_deco = self.time + gen_range(1.6, 3.2);
+            let from = vec2(-40.0, gen_range(0.55, 0.9) * h);
+            let to = vec2(gen_range(0.2, 0.9) * w, gen_range(0.62, 0.95) * h);
+            self.deco.push(Deco { from, to, born: self.time, dur: 1.7, landed: false });
+        }
+        let cell = (w.min(h) * 0.07).max(30.0);
+        let time = self.time;
+        let mut splashes = vec![];
+        for d in self.deco.iter_mut() {
+            let u = ((time - d.born) as f32 / d.dur).clamp(0.0, 1.0);
+            let ground = d.from + (d.to - d.from) * u;
+            let hm = (d.to - d.from).length() * 0.35;
+            let pos = ground - vec2(0.0, 4.0 * u * (1.0 - u) * hm);
+            let dir = ((d.to - d.from) + vec2(0.0, -hm * 4.0 * (1.0 - 2.0 * u))).normalize_or_zero();
+            if u < 1.0 {
+                draw_ellipse(ground.x, ground.y, cell * 0.3, cell * 0.12, 0.0, Color::new(0.0, 0.0, 0.0, 0.25));
+                draw_bomb(pos, dir, cell * 0.28 * (1.0 + 0.8 * 4.0 * u * (1.0 - u)), time as f32);
+            } else if !d.landed {
+                d.landed = true;
+                splashes.push(d.to);
+            }
+        }
+        for p in splashes {
+            self.fx.splash(p, cell);
+        }
+        self.deco.retain(|d| time - d.born < d.dur as f64 + 0.05);
+    }
+
+    fn mode_pick(&mut self, th: &Theme, host: bool) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        text_c(if host { "Host a room" } else { "Play vs Computer" }, w / 2.0, h * 0.11, 40.0 * k, th.text);
+        text_c("Choose a ruleset", w / 2.0, h * 0.11 + 38.0 * k, 22.0 * k, th.dim);
+        let portrait = h > w;
+        let m = 14.0 * k;
+        let (cw, ch) = if portrait { (w - 2.0 * m, (h * 0.5 - 2.0 * m) / 3.0) } else { ((w - 4.0 * m) / 3.0, h * 0.42) };
+        let y0 = h * 0.2;
+        let mut chosen = None;
+        for (i, mode) in Mode::ALL.iter().enumerate() {
+            let r = if portrait {
+                Rect::new(m, y0 + i as f32 * (ch + m), cw, ch)
+            } else {
+                Rect::new(m + i as f32 * (cw + m), y0, cw, ch)
+            };
+            let hot = self.inp.down && r.contains(self.inp.press_pos) && r.contains(self.inp.pos);
+            let base = [rgb(36, 84, 130), rgb(60, 100, 70), rgb(150, 50, 40)][i];
+            fill_round(r.x, r.y + 4.0, r.w, r.h, 18.0, Color::new(0.0, 0.0, 0.0, 0.35));
+            fill_round(r.x, r.y, r.w, r.h, 18.0, if hot { lerp_c(base, BLACK, 0.3) } else { base });
+            fill_round(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h * 0.4, 15.0, Color::new(1.0, 1.0, 1.0, 0.07));
+            text_c(mode.name(), r.x + r.w / 2.0, r.y + r.h * 0.2, 36.0 * k, WHITE);
+            wrap_text(mode.blurb(), r.x + r.w * 0.08, r.y + r.h * 0.42, r.w * 0.84, 21.0 * k, alpha(WHITE, 0.9));
+            let tag = match mode {
+                Mode::Classic => "10x10 · 5 ships",
+                Mode::Tactics => "Move OR shoot each turn",
+                Mode::Chaos => "Real-time · cooldowns",
+            };
+            text_c(tag, r.x + r.w / 2.0, r.y + r.h * 0.88, 18.0 * k, alpha(WHITE, 0.75));
+            if self.inp.tapped_in(r) {
+                chosen = Some(*mode);
+            }
+        }
+        if button(&self.inp, Rect::new(m, h - 70.0 * k, 130.0 * k, 52.0 * k), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+            self.scene = Scene::Menu;
+        }
+        if let Some(mode) = chosen {
+            self.audio.play(Sfx::Tap);
+            self.begin(ClientMsg::CreateRoom { mode, vs_bot: !host });
+        }
+    }
+
+    fn begin(&mut self, msg: ClientMsg) {
+        net::connect();
+        net::send(&msg);
+        self.conn_active = true;
+        self.connect_started = self.time;
+        self.scene = Scene::Connecting;
+    }
+
+    fn connecting(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let dots = ".".repeat(1 + (self.time * 3.0) as usize % 3);
+        text_c(&format!("Connecting{dots}"), w / 2.0, h * 0.45, 40.0 * k, th.text);
+        if button(&self.inp, Rect::new(w / 2.0 - 90.0 * k, h * 0.55, 180.0 * k, 54.0 * k), "Cancel", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+            net::close();
+            self.conn_active = false;
+            self.scene = Scene::Menu;
+        }
+    }
+
+    fn join(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        text_c("Join a room", w / 2.0, h * 0.09, 40.0 * k, th.text);
+        text_c("Enter the 4-letter code", w / 2.0, h * 0.09 + 36.0 * k, 22.0 * k, th.dim);
+        let bs = (h * 0.1).clamp(54.0, 92.0 * k);
+        let total = bs * 4.0 + 12.0 * k * 3.0;
+        for i in 0..4 {
+            let r = Rect::new((w - total) / 2.0 + i as f32 * (bs + 12.0 * k), h * 0.2, bs, bs * 1.15);
+            fill_round(r.x, r.y, r.w, r.h, 12.0, Color::new(0.0, 0.0, 0.0, 0.5));
+            if let Some(ch) = self.join_code.chars().nth(i) {
+                text_c(&ch.to_string(), r.x + r.w / 2.0, r.y + r.h / 2.0, bs * 0.75, th.text);
+            } else if i == self.join_code.len() {
+                draw_rectangle(r.x + r.w * 0.2, r.y + r.h * 0.82, r.w * 0.6, 4.0, alpha(th.accent, 0.5 + 0.5 * (self.time as f32 * 5.0).sin()));
+            }
+        }
+        // keypad
+        let cols = 6;
+        let kw = ((w - 40.0 * k) / cols as f32).min(88.0 * k);
+        let kh = kw * 0.86;
+        let kx = (w - kw * cols as f32) / 2.0;
+        let ky = h * 0.2 + bs * 1.15 + 28.0 * k;
+        let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        let mut typed = None;
+        for (i, ch) in LETTERS.chars().enumerate() {
+            let r = Rect::new(kx + (i % cols) as f32 * kw + 3.0, ky + (i / cols) as f32 * kh + 3.0, kw - 6.0, kh - 6.0);
+            if button(&self.inp, r, &ch.to_string(), true, &style, kh * 0.5) {
+                typed = Some(ch);
+            }
+        }
+        let ry = ky + 4.0 * kh + 14.0 * k;
+        let bw = (w * 0.28).min(190.0 * k);
+        let bh = 56.0 * k;
+        let gap = 14.0 * k;
+        let x0 = (w - (bw * 3.0 + gap * 2.0)) / 2.0;
+        if button(&self.inp, Rect::new(x0, ry, bw, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+            self.scene = Scene::Menu;
+        }
+        if button(&self.inp, Rect::new(x0 + bw + gap, ry, bw, bh), "Delete", !self.join_code.is_empty(), &Btn { fill: rgb(140, 80, 40), text: WHITE }, 24.0 * k) {
+            self.join_code.pop();
+        }
+        if button(&self.inp, Rect::new(x0 + 2.0 * (bw + gap), ry, bw, bh), "Join", self.join_code.len() == 4, &Btn { fill: rgb(30, 130, 80), text: WHITE }, 26.0 * k) {
+            let code = self.join_code.clone();
+            self.begin(ClientMsg::JoinRoom { code });
+        }
+        if let Some(ch) = typed {
+            if self.join_code.len() < 4 {
+                self.join_code.push(ch);
+                self.audio.play(Sfx::Tap);
+            }
+        }
+        // physical keyboard too
+        while let Some(c) = get_char_pressed() {
+            let c = c.to_ascii_uppercase();
+            if LETTERS.contains(c) && self.join_code.len() < 4 {
+                self.join_code.push(c);
+            }
+        }
+        if is_key_pressed(KeyCode::Backspace) {
+            self.join_code.pop();
+        }
+    }
+
+    fn backgrounds(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let m = 14.0 * k;
+        text_c("Backgrounds", w / 2.0, h * 0.09, 42.0 * k, th.text);
+        text_c(th.name, w / 2.0, h * 0.09 + 44.0 * k, 28.0 * k, th.accent);
+        text_c(th.blurb, w / 2.0, h * 0.09 + 78.0 * k, 21.0 * k, th.dim);
+
+        // board preview so you can judge legibility
+        let s = (h * 0.34).min(w * 0.5);
+        let br = BoardRect::new((w - s) / 2.0, h * 0.25, s);
+        draw_grid(&br, th, "PREVIEW", false);
+        draw_ship(ShipKind::Battleship, br.corner(Coord::new(1, 2)), br.cell, Orient::H, self.time as f32, 0b0100, false, 1.0);
+        draw_ship(ShipKind::Destroyer, br.corner(Coord::new(6, 5)), br.cell, Orient::V, self.time as f32, 0, false, 1.0);
+        draw_peg(br.center(Coord::new(3, 2)), br.cell, true, 10.0);
+        draw_peg(br.center(Coord::new(7, 1)), br.cell, false, 10.0);
+        draw_peg(br.center(Coord::new(2, 7)), br.cell, false, 10.0);
+
+        let n = theme::COUNT;
+        let cw = ((w - m * (n as f32 + 1.0)) / n as f32).min(190.0 * k);
+        let ch = cw * 0.8;
+        let total = cw * n as f32 + m * (n as f32 - 1.0);
+        let y = h - ch - 90.0 * k;
+        let mut pick = None;
+        for i in 0..n {
+            let t = theme::theme(i);
+            let r = Rect::new((w - total) / 2.0 + i as f32 * (cw + m), y - if i == self.theme { 10.0 } else { 0.0 }, cw, ch);
+            fill_round(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0, 14.0, if i == self.theme { th.accent } else { Color::new(0.0, 0.0, 0.0, 0.5) });
+            grad_v(r.x, r.y, r.w, r.h * 0.62, t.top, lerp_c(t.top, t.bottom, 0.6));
+            grad_v(r.x, r.y + r.h * 0.62, r.w, r.h * 0.38, lerp_c(t.top, t.bottom, 0.6), t.bottom);
+            draw_circle(r.x + r.w * 0.75, r.y + r.h * 0.25, r.h * 0.11, alpha(t.accent, 0.95));
+            draw_rectangle(r.x, r.y + r.h * 0.74, r.w, r.h * 0.26, Color::new(0.0, 0.0, 0.0, 0.45));
+            text_c(t.name, r.x + r.w / 2.0, r.y + r.h * 0.87, (cw * 0.115).max(14.0), WHITE);
+            if self.inp.tapped_in(r) {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            self.theme = i;
+            net::store_set(net::KEY_THEME, i as i32);
+            self.audio.play(Sfx::Tap);
+            self.fx.sparkle(self.inp.pos, theme::theme(i).accent);
+        }
+        if button(&self.inp, Rect::new((w - 200.0 * k) / 2.0, h - 70.0 * k, 200.0 * k, 54.0 * k), "Done", true, &self.btn_style(th), 26.0 * k) {
+            self.scene = Scene::Menu;
+        }
+    }
+
+    // ------------------------------------------------------------- network
+
+    fn on_packet(&mut self, pk: ServerPacket) {
+        self.offset = pk.now as i64 - (self.time * 1000.0) as i64;
+        let now = self.time;
+        match pk.msg {
+            ServerMsg::RoomJoined { code, rules, .. } => {
+                self.m = Some(Match::new(rules, code));
+                self.scene = Scene::Match;
+            }
+            ServerMsg::Phase(p) => {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+                if let Some(m) = self.m.as_mut() {
+                    m.phase = p;
+                    if p == Phase::Battle {
+                        m.banner = Some(("BATTLE STATIONS!".into(), now, rgb(255, 200, 60)));
+                        self.audio.play(Sfx::Ready);
+                    }
+                }
+            }
+            ServerMsg::OpponentReady => {
+                if let Some(m) = self.m.as_mut() {
+                    m.opp_ready = true;
+                }
+            }
+            ServerMsg::OpponentMoved => {
+                if let Some(m) = self.m.as_mut() {
+                    m.banner = Some(("Enemy repositioned a ship!".into(), now, rgb(255, 220, 120)));
+                }
+            }
+            ServerMsg::OpponentLeft => {
+                if let Some(m) = self.m.as_mut() {
+                    m.opp_left = true;
+                    m.won = Some(true);
+                    m.banner = Some(("Opponent left the battle".into(), now, rgb(255, 220, 120)));
+                }
+            }
+            ServerMsg::Fleet(v) => {
+                if let Some(m) = self.m.as_mut() {
+                    m.fleet = v;
+                    let ok = m.sel.and_then(|i| m.fleet.get(i as usize)).map(|s| !s.is_sunk()).unwrap_or(false);
+                    if !ok {
+                        m.sel = m.fleet.iter().find(|s| !s.is_sunk()).map(|s| s.id);
+                    }
+                }
+            }
+            ServerMsg::Turn { yours } => {
+                if let Some(m) = self.m.as_mut() {
+                    m.my_turn = yours;
+                    m.busy = false;
+                    if yours {
+                        m.banner = Some(("YOUR TURN".into(), now, rgb(120, 255, 160)));
+                        self.audio.play(Sfx::Ready);
+                    }
+                }
+            }
+            ServerMsg::ShotLaunched { shot, by_you, ship, targets, launched_at, impact_at } => {
+                let dur = (impact_at.saturating_sub(launched_at)) as f32 / 1000.0;
+                if let Some(m) = self.m.as_mut() {
+                    for (i, t) in targets.iter().enumerate() {
+                        m.projs.push(Proj {
+                            shot,
+                            by_you,
+                            ship,
+                            target: *t,
+                            born: now,
+                            delay: i as f32 * 0.06,
+                            dur: (dur - 0.05).max(0.3),
+                            sky_x: gen_range(-0.25, 0.25),
+                            last_smoke: 0.0,
+                        });
+                    }
+                    if by_you {
+                        m.busy = !m.rules.mode.is_realtime();
+                    }
+                }
+                self.audio.play(if by_you { Sfx::Launch } else { Sfx::Whistle });
+                if by_you {
+                    self.audio.play(Sfx::Whistle);
+                }
+            }
+            ServerMsg::ShotResolved { shot, by_you, cells, sunk } => self.on_resolved(shot, by_you, cells, sunk),
+            ServerMsg::GameOver { you_won, enemy } => {
+                if let Some(m) = self.m.as_mut() {
+                    m.won = Some(you_won);
+                    m.enemy_reveal = enemy;
+                    m.busy = false;
+                    m.banner = Some((if you_won { "VICTORY!" } else { "DEFEAT" }.into(), now, if you_won { rgb(120, 255, 160) } else { rgb(255, 110, 100) }));
+                }
+                self.audio.play(if you_won { Sfx::Win } else { Sfx::Lose });
+            }
+            ServerMsg::Error { message } => {
+                if let Some(m) = self.m.as_mut() {
+                    m.busy = false;
+                }
+                if self.scene == Scene::Connecting {
+                    net::close();
+                    self.conn_active = false;
+                    self.scene = Scene::Menu;
+                }
+                self.toast(&message);
+            }
+        }
+    }
+
+    fn on_resolved(&mut self, shot: u32, by_you: bool, cells: Vec<battleship_core::CellResult>, sunk: Vec<ShipReveal>) {
+        let lay = self.layout();
+        let now = self.time;
+        let Some(m) = self.m.as_mut() else { return };
+        m.projs.retain(|p| p.shot != shot);
+        let side = if by_you { Side::Enemy } else { Side::Own };
+        let mut any_hit = false;
+        for c in &cells {
+            let fnorm = lay.cam.frame(side).n;
+            let wc = lay.cam.cell_center(side, c.coord) + fnorm * 0.2;
+            let (pos, cell) = (lay.cam.project(wc), lay.cam.cell_px(wc));
+            let marks = if by_you { &mut m.enemy_marks } else { &mut m.own_marks };
+            marks.insert(c.coord, Mark { hit: c.hit, born: now });
+            if c.hit {
+                any_hit = true;
+                if self.realistic {
+                    self.fx3.explode_hit(wc, fnorm);
+                } else {
+                    self.fx.explosion(pos, cell);
+                }
+            } else if self.realistic {
+                self.fx3.explode_miss(wc - fnorm * if self.console { 0.04 } else { 0.2 }, fnorm, true);
+            } else {
+                self.fx.splash(pos, cell);
+            }
+        }
+        if any_hit {
+            m.shake = if by_you { 0.6 } else { 1.0 };
+            self.audio.play(Sfx::Boom);
+        } else {
+            self.audio.play(Sfx::Splash);
+        }
+        self.audio.play(Sfx::Peg);
+        for s in &sunk {
+            if by_you {
+                m.enemy_sunk.push(*s);
+                m.banner = Some((format!("Enemy {} sunk!", s.kind.name()), now, rgb(120, 255, 160)));
+            } else {
+                m.banner = Some((format!("Your {} was sunk!", s.kind.name()), now, rgb(255, 110, 100)));
+            }
+            self.audio.play(Sfx::Sink);
+        }
+        if sunk.is_empty() && any_hit {
+            m.banner = Some((if by_you { "DIRECT HIT!" } else { "We've been hit!" }.into(), now, if by_you { rgb(255, 200, 60) } else { rgb(255, 130, 100) }));
+        } else if sunk.is_empty() {
+            m.banner = Some((if by_you { "Splash... miss" } else { "They missed!" }.into(), now, rgb(190, 225, 255)));
+        }
+    }
+
+    // --------------------------------------------------------------- match
+
+    fn layout(&self) -> Layout {
+        let (w, h) = (screen_width(), screen_height());
+        let portrait = h > w * 1.05;
+        let m = (w.min(h) * 0.02).max(8.0);
+        let top_h = (h * 0.07).clamp(40.0, 60.0);
+        // landscape uses a single-row bar, which hands the height back to the scene
+        let hud_h = if portrait { (h * 0.15).clamp(120.0, 170.0) } else { (h * 0.115).clamp(66.0, 126.0) };
+        let hud = Rect::new(m, h - hud_h, w - 2.0 * m, hud_h - m);
+        // the see-through top bar may overlap the far edge of the scene
+        let over = if portrait { top_h } else { top_h * 0.72 };
+        let area = Rect::new(0.0, over, w, h - hud_h - over);
+        // together with the roomier area this draws everything about 30% larger
+        // single boards can come closer than the two-board view without losing squares off the edge
+        let near = if self.view == View::Overview {
+            if !self.console { 1.04 } else if portrait { 1.05 } else { 1.13 }
+        } else if portrait {
+            1.08
+        } else {
+            1.2
+        };
+        let yaw = (self.time as f32 * 0.25).sin() * 0.00875;
+        let b = Cam::fit(self.view, area, w, h, portrait, yaw, 0.0, self.console);
+        let u = ((self.time - self.view_t0) / 0.8).clamp(0.0, 1.0) as f32;
+        let cam = if u >= 1.0 {
+            b
+        } else {
+            let a = Cam::fit(self.view_prev, area, w, h, portrait, yaw, 0.0, self.console);
+            Cam::lerp(&a, &b, u * u * (3.0 - 2.0 * u))
+        };
+        let cam = cam.zoomed(self.zoom * near, self.pan).orbited(self.yaw, self.pitch_off);
+        Layout { cam: cam.shaken(self.shake_off), hud, top_h }
+    }
+
+    fn ship_center_on_own(cam: &Cam, v: &ShipView) -> Vec3 {
+        let cells = v.cells();
+        let mut c = Vec3::ZERO;
+        for x in &cells {
+            c += cam.cell_center(Side::Own, *x);
+        }
+        c / cells.len() as f32
+    }
+
+    fn bomb_at(p: &Proj, fleet: &[ShipView], cam: &Cam, u: f32) -> Vec3 {
+        let side = if p.by_you { Side::Enemy } else { Side::Own };
+        let end = cam.cell_center(side, p.target) + cam.frame(side).n * 0.15;
+        let (start, hmax) = if p.by_you {
+            let s = p
+                .ship
+                .and_then(|i| fleet.get(i as usize))
+                .map(|v| Self::ship_center_on_own(cam, v))
+                .unwrap_or(cam.cell_center(Side::Own, Coord::new(5, 5)));
+            let s = s + vec3(0.0, 0.8, 0.0);
+            (s, 5.0 + (end - s).length() * 0.35)
+        } else {
+            (end + vec3(p.sky_x * 40.0, 26.0, -22.0), 2.0)
+        };
+        let g = start.lerp(end, u);
+        g + vec3(0.0, 4.0 * u * (1.0 - u) * hmax, 0.0)
+    }
+
+    /// Position, heading and progress of a bomb, or None while it is still queued.
+    fn bomb_state(p: &Proj, fleet: &[ShipView], cam: &Cam, now: f64) -> Option<(Vec3, Vec3, f32)> {
+        let age = (now - p.born) as f32 - p.delay;
+        if age < 0.0 {
+            return None;
+        }
+        let u = (age / p.dur).clamp(0.0, 1.0);
+        let pos = Self::bomb_at(p, fleet, cam, u);
+        let dir = Self::bomb_at(p, fleet, cam, (u + 0.01).min(1.0)) - Self::bomb_at(p, fleet, cam, (u - 0.01).max(0.0));
+        Some((pos, dir, u))
+    }
+
+    /// Swings each needle toward its reading like a sprung movement.
+    fn update_gauges(&mut self, dt: f32) {
+        let Some(m) = self.m.as_ref() else { return };
+        let enemy_hits = m.enemy_marks.values().filter(|k| k.hit).count();
+        let own_damage: u32 = m.fleet.iter().map(|v| v.damage.count_ones()).sum();
+        let shots = m.enemy_marks.len();
+        let ready = if m.rules.mode.is_realtime() {
+            let now = self.srv_now();
+            m.sel.and_then(|i| m.fleet.get(i as usize)).map_or(0.0, |v| {
+                let wait = v.fire_ready.saturating_sub(now) as f32;
+                1.0 - (wait / v.kind.weapon().cooldown_ms() as f32).clamp(0.0, 1.0)
+            })
+        } else if m.my_turn && !m.busy {
+            1.0
+        } else {
+            0.12
+        };
+        let target = [
+            1.0 - enemy_hits as f32 / 17.0,
+            1.0 - own_damage as f32 / 17.0,
+            if shots == 0 { 0.0 } else { enemy_hits as f32 / shots as f32 },
+            ready,
+        ];
+        let dt = dt.min(0.04);
+        for i in 0..4 {
+            self.needle_speed[i] += ((target[i] - self.gauges[i]) * 38.0 - self.needle_speed[i] * 7.5) * dt;
+            self.gauges[i] += self.needle_speed[i] * dt;
+        }
+    }
+
+    fn telemetry(&self) -> console::Telemetry {
+        let Some(m) = self.m.as_ref() else { return console::Telemetry::default() };
+        console::Telemetry {
+            shots: m.enemy_marks.iter().map(|(c, k)| (*c, k.hit)).collect(),
+            aim: m.reticle,
+            incoming: m.projs.iter().filter(|p| !p.by_you).map(|p| ((self.time - p.born) as f32 - p.delay) / p.dur.max(0.1)).find(|u| (0.0..1.0).contains(u)),
+            gauges: self.gauges,
+        }
+    }
+
+    fn update_match_fx(&mut self, dt: f32) {
+        let lay = self.layout();
+        let now = self.time;
+        let Some(m) = self.m.as_mut() else { return };
+        let mut puffs = vec![];
+        let mut trails = vec![];
+        for p in m.projs.iter_mut() {
+            if let Some((pos, dir, _)) = Self::bomb_state(p, &m.fleet, &lay.cam, now) {
+                if now - p.last_smoke > 0.03 {
+                    p.last_smoke = now;
+                    puffs.push((lay.cam.project(pos), lay.cam.cell_px(pos)));
+                    trails.push((pos, dir));
+                }
+            }
+        }
+        m.projs.retain(|p| now - p.born < (p.dur + 4.0) as f64);
+        if self.realistic {
+            for (pos, dir) in trails {
+                self.fx3.trail(pos, dir);
+            }
+            return;
+        }
+        for (p, cell) in puffs {
+            self.fx.smoke(p, cell * 0.5);
+        }
+        // sparks off wounded ships
+        for v in &m.fleet {
+            for i in 0..v.kind.len() {
+                if v.damage & (1 << i) != 0 && gen_range(0.0, 1.0) < dt * 2.0 {
+                    let wc = lay.cam.cell_center(Side::Own, v.cells()[i as usize]) + vec3(0.0, 0.5, 0.0);
+                    self.fx.ember(lay.cam.project(wc), lay.cam.cell_px(wc));
+                }
+            }
+        }
+        for s in &m.enemy_sunk {
+            for c in s.cells() {
+                if gen_range(0.0, 1.0) < dt * 0.8 {
+                    let wc = lay.cam.cell_center(Side::Enemy, c) + vec3(0.0, 0.4, 0.0);
+                    self.fx.ember(lay.cam.project(wc), lay.cam.cell_px(wc));
+                }
+            }
+        }
+    }
+
+    /// Wheel / pinch zoom, right- or middle-drag pan, and PAN-mode drag.
+    fn camera_input(&mut self, area: Rect, cam: &Cam) {
+        let inp = self.inp;
+        let mut zoom = self.zoom;
+        let mut pan = self.pan;
+        let unit = cam.unit_per_px();
+        let sp = cam.pitch_sin();
+        self.multi_touch = false;
+        if area.contains(inp.pos) {
+            let (_, wy) = mouse_wheel();
+            if wy != 0.0 {
+                zoom *= 1.0 + wy.signum() * 0.12;
+            }
+        }
+        // screen directions on the water plane, so panning follows the orbit
+        let fwd3 = cam.target - cam.pos;
+        let f2 = vec2(fwd3.x, fwd3.z).normalize_or_zero();
+        let r2 = vec2(-f2.y, f2.x);
+        let screen_pan = |dx: f32, dy: f32| r2 * (-dx * unit) + f2 * (dy * unit / sp);
+        let ts = touches();
+        if ts.len() >= 2 {
+            self.multi_touch = true;
+            let (a, b) = (ts[0].position, ts[1].position);
+            let dist = a.distance(b).max(1.0);
+            let mid = (a + b) * 0.5;
+            if let Some((d0, m0)) = self.last_pinch {
+                zoom *= dist / d0;
+                let dm = mid - m0;
+                pan += screen_pan(dm.x, dm.y);
+            }
+            self.last_pinch = Some((dist, mid));
+        } else {
+            self.last_pinch = None;
+        }
+        let d = inp.pos - self.prev_pos;
+        // right-drag orbits the camera, middle-drag pans
+        let rmb = is_mouse_button_down(MouseButton::Right);
+        let mmb = is_mouse_button_down(MouseButton::Middle);
+        let hand = self.pan_mode && inp.down && !inp.pressed && area.contains(inp.press_pos);
+        if rmb && !self.multi_touch {
+            self.yaw -= d.x * 0.006;
+            self.pitch_off = (self.pitch_off + d.y * 0.005).clamp(-0.9, 0.7);
+        }
+        if (mmb || hand) && !self.multi_touch {
+            pan += screen_pan(d.x, d.y);
+        }
+        // WASD slides the view across the board
+        let dt = get_frame_time().min(0.05);
+        let speed = 9.0 * dt / zoom.max(0.7);
+        let mut mv = Vec2::ZERO;
+        if is_key_down(KeyCode::W) {
+            mv += f2;
+        }
+        if is_key_down(KeyCode::S) {
+            mv -= f2;
+        }
+        if is_key_down(KeyCode::D) {
+            mv += r2;
+        }
+        if is_key_down(KeyCode::A) {
+            mv -= r2;
+        }
+        pan += mv * speed;
+        self.prev_pos = inp.pos;
+        self.zoom = zoom.clamp(0.7, 4.0);
+        self.pan = pan.clamp(Vec2::splat(-16.0), Vec2::splat(16.0));
+    }
+
+    /// + / - / PAN / RST buttons, right-aligned at `x_right`.
+    fn view_controls(&mut self, x_right: f32, y: f32, bs: f32) {
+        let inp = self.inp;
+        let gap = 6.0;
+        let widths = [bs, bs, bs * 1.7, bs * 1.7];
+        let total: f32 = widths.iter().sum::<f32>() + gap * 3.0;
+        let mut x = x_right - total;
+        self.ctrl_rect = Rect::new(x - 4.0, y - 4.0, total + 8.0, bs + 8.0);
+        for (i, wd) in widths.iter().enumerate() {
+            let r = Rect::new(x, y, *wd, bs);
+            let on = i == 2 && self.pan_mode;
+            let fill = if on { rgb(30, 140, 80) } else { rgb(40, 100, 150) };
+            let label = ["+", "-", "PAN", "RST"][i];
+            if button(&inp, r, label, true, &Btn { fill, text: WHITE }, bs * if i < 2 { 0.6 } else { 0.38 }) {
+                match i {
+                    0 => self.zoom = (self.zoom * 1.3).min(4.0),
+                    1 => self.zoom = (self.zoom / 1.3).max(0.7),
+                    2 => self.pan_mode = !self.pan_mode,
+                    _ => {
+                        self.zoom = 1.0;
+                        self.pan = Vec2::ZERO;
+                        self.yaw = 0.0;
+                        self.pitch_off = 0.0;
+                    }
+                }
+            }
+            x += wd + gap;
+        }
+    }
+
+    fn leave_match(&mut self) {
+        net::send(&ClientMsg::Leave);
+        net::close();
+        self.conn_active = false;
+        self.m = None;
+        self.scene = Scene::Menu;
+    }
+
+    fn match_scene(&mut self, th: &Theme) {
+        let phase = match self.m.as_ref() {
+            Some(m) => m.phase,
+            None => {
+                self.scene = Scene::Menu;
+                return;
+            }
+        };
+        match phase {
+            Phase::Waiting => self.waiting(th),
+            Phase::Placement => self.placement(th),
+            Phase::Battle | Phase::Over { .. } => self.battle(th),
+        }
+    }
+
+    fn waiting(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let code = self.m.as_ref().map(|m| m.code.clone()).unwrap_or_default();
+        text_c("Room code", w / 2.0, h * 0.2, 30.0 * k, th.dim);
+        let bs = (h * 0.14).clamp(70.0, 130.0 * k);
+        let total = bs * 4.0 + 14.0 * k * 3.0;
+        for (i, ch) in code.chars().enumerate() {
+            let r = Rect::new((w - total) / 2.0 + i as f32 * (bs + 14.0 * k), h * 0.28, bs, bs * 1.2);
+            fill_round(r.x, r.y + 4.0, r.w, r.h, 14.0, Color::new(0.0, 0.0, 0.0, 0.4));
+            fill_round(r.x, r.y, r.w, r.h, 14.0, rgb(250, 244, 226));
+            text_c(&ch.to_string(), r.x + r.w / 2.0, r.y + r.h / 2.0, bs * 0.85, rgb(30, 40, 60));
+        }
+        let dots = ".".repeat(1 + (self.time * 2.0) as usize % 3);
+        text_c(&format!("Waiting for an opponent{dots}"), w / 2.0, h * 0.28 + bs * 1.2 + 50.0 * k, 28.0 * k, th.text);
+        text_c("Share the code. They tap Join a Room.", w / 2.0, h * 0.28 + bs * 1.2 + 86.0 * k, 21.0 * k, th.dim);
+        if button(&self.inp, Rect::new(w / 2.0 - 100.0 * k, h * 0.78, 200.0 * k, 56.0 * k), "Cancel", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+            self.leave_match();
+        }
+    }
+
+    // ----------------------------------------------------------- placement
+
+    fn placement(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let portrait = h > w * 1.05;
+        let m = 14.0 * k;
+        let top_h = 56.0 * k;
+        let (br, tray) = if portrait {
+            let s = (w - 2.0 * m).min((h - top_h) * 0.56 / 1.07);
+            let br = BoardRect::new((w - s) / 2.0, top_h, s);
+            let ty = top_h + s * 1.07 + m;
+            (br, Rect::new(m, ty, w - 2.0 * m, h - ty - m))
+        } else {
+            let s = ((h - top_h - m) / 1.07).min(w * 0.56);
+            let br = BoardRect::new(m, top_h, s);
+            (br, Rect::new(m * 2.0 + s, top_h, w - s - 3.0 * m, h - top_h - m))
+        };
+        let cam0 = Cam::fit(View::Fleet, br.full(), w, h, portrait, 0.0, if self.console { 0.95 } else { 1.2 }, self.console).zoomed(if self.console { 1.1 } else { 1.0 }, Vec2::ZERO);
+        self.camera_input(br.full(), &cam0.zoomed(self.zoom, self.pan));
+        let cam = cam0.zoomed(self.zoom, self.pan).orbited(self.yaw, self.pitch_off);
+        let console = self.console;
+        let env = world3d::env(self.theme, th);
+        let detail = self.detail;
+        let grid = self.grid;
+        let blocked = self.pan_mode || self.multi_touch;
+        let ctrl = self.ctrl_rect;
+
+        let inp = self.inp;
+        let time = self.time as f32;
+        let mut do_ready = false;
+        let mut do_random = false;
+        let mut do_leave = false;
+        let mut do_rotate = false;
+        let mut sfx = vec![];
+        {
+            let m_ = self.m.as_mut().unwrap();
+            let locked = m_.ready_sent;
+            let cell_at = |p: Vec2| if blocked || ctrl.contains(p) { None } else { cam.cell_at(Side::Own, p) };
+
+            // pointer interactions on the board
+            if !locked {
+                if inp.pressed {
+                    if let Some(c) = cell_at(inp.pos) {
+                        if m_.held.is_none() {
+                            let hit = (0..5).find(|&i| {
+                                m_.placing[i]
+                                    .map(|(o, or)| ship_cells(ShipKind::ALL[i], o, or).contains(&c))
+                                    .unwrap_or(false)
+                            });
+                            if let Some(i) = hit {
+                                let (o, or) = m_.placing[i].unwrap();
+                                m_.grab = match or {
+                                    Orient::H => c.x - o.x,
+                                    Orient::V => c.y - o.y,
+                                };
+                                m_.pickup = Some((i as u8, c, o, or));
+                                m_.held = Some((i as u8, or));
+                                m_.placing[i] = None;
+                            }
+                        }
+                    }
+                }
+                if let Some((id, or)) = m_.held {
+                    let hov = if inp.down || inp.released { cell_at(inp.pos) } else { None };
+                    m_.ghost = hov.map(|c| ghost_origin(c, or, ShipKind::ALL[id as usize].len() as i8, m_.grab));
+                    if inp.released {
+                        let mut placed = false;
+                        // tap on a picked-up ship without dragging = rotate in place
+                        if let Some((pid, pc, po, por)) = m_.pickup {
+                            if pid == id && cell_at(inp.pos) == Some(pc) {
+                                let flipped = por.flip();
+                                let len = ShipKind::ALL[id as usize].len() as i8;
+                                let o2 = ghost_origin(pc, flipped, len, 0);
+                                let (no, nor) = if can_place_at(&m_.placing, id as usize, o2, flipped) { (o2, flipped) } else { (po, por) };
+                                m_.placing[id as usize] = Some((no, nor));
+                                m_.last_orient = nor;
+                                m_.held = None;
+                                placed = true;
+                            }
+                        }
+                        if !placed {
+                            if let Some(o) = m_.ghost {
+                                if can_place_at(&m_.placing, id as usize, o, or) {
+                                    m_.placing[id as usize] = Some((o, or));
+                                    m_.last_orient = or;
+                                    m_.held = None;
+                                    sfx.push(Sfx::Peg);
+                                    placed = true;
+                                }
+                            }
+                        }
+                        if !placed {
+                            if let Some((pid, _, po, por)) = m_.pickup {
+                                if pid == id {
+                                    m_.placing[id as usize] = Some((po, por)); // snap back
+                                    m_.held = None;
+                                }
+                            }
+                        }
+                        m_.pickup = None;
+                    }
+                }
+            }
+
+            // ---- the 3D scene (drawn before the 2D tray so the tray sits on top)
+            {
+                clear_background(if console { rgb(24, 18, 15) } else { env.horizon });
+                set_camera(&cam.camera3d());
+                let mut mb = Mb::new();
+                if console {
+                    if let Some(a) = self.assets.as_ref() {
+                        console::draw_scene(&mut mb, &cam, a, time, None, None, [false; 5], detail, grid, &console::Telemetry { gauges: [1.0, 1.0, 0.0, 0.0], ..Default::default() });
+                    }
+                } else if let Some(a) = self.assets.as_ref() {
+                    world3d::draw_environment(&mut mb, &a.shaders, &cam, &env, time, &[Side::Own], grid);
+                    world3d::draw_board(&mut mb, &cam, Side::Own, &env);
+                    console::sea_rails(&mut mb, a, cam.origin(Side::Own));
+                }
+                let fo = cam.frame(Side::Own);
+                let o = fo.o;
+                let lift = if console { 0.12 } else { world3d::TILE_Y };
+                let fade = if locked { 0.85 } else { 1.0 };
+                for i in 0..5 {
+                    if let Some((org, or)) = m_.placing[i] {
+                        world3d::draw_ship(&mut mb, o, org, ShipKind::ALL[i], or, 0, false, time, i as f32 * 1.7, fade, console);
+                    }
+                }
+                if let (Some((id, or)), Some(g), true) = (m_.held, m_.ghost, inp.down) {
+                    let ok = can_place_at(&m_.placing, id as usize, g, or);
+                    let col = if ok { Color::new(0.3, 1.0, 0.5, 0.4) } else { Color::new(1.0, 0.3, 0.3, 0.45) };
+                    let kind = ShipKind::ALL[id as usize];
+                    for c in ship_cells(kind, g, or) {
+                        if c.in_bounds() {
+                            world3d::draw_tile(&mut mb, &fo, c, col, lift);
+                        }
+                    }
+                    world3d::draw_ship(&mut mb, o, g, kind, or, 0, false, time, id as f32, 0.7, console);
+                }
+                mb.flush();
+                if let Some(a) = self.assets.as_ref() {
+                    mb.flush_glass(&a.shaders);
+                }
+                set_default_camera();
+                if !console {
+                    board_labels(&cam, Side::Own, th, "YOUR WATERS");
+                }
+                text_c("Deploy your fleet", w / 2.0, top_h * 0.5, 30.0 * k, th.text);
+            }
+
+            // tray
+            let n = 5;
+            let g = 8.0 * k;
+            let (cw, ch, cols) = if portrait { ((tray.w - g * 4.0) / 5.0, tray.h * 0.4, 5) } else { (tray.w, ((tray.h * 0.5) - g * 4.0) / 5.0, 1) };
+            let _ = n;
+            for i in 0..5usize {
+                let r = if cols == 5 { Rect::new(tray.x + i as f32 * (cw + g), tray.y, cw, ch) } else { Rect::new(tray.x, tray.y + i as f32 * (ch + g), cw, ch) };
+                let placed = m_.placing[i].is_some();
+                let held = m_.held.map(|(id, _)| id as usize == i).unwrap_or(false);
+                fill_round(r.x, r.y, r.w, r.h, 10.0, if placed { Color::new(0.1, 0.35, 0.2, 0.8) } else { Color::new(0.04, 0.08, 0.14, 0.78) });
+                if held {
+                    draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, th.accent);
+                }
+                let kind = ShipKind::ALL[i];
+                if cols == 5 {
+                    text_c(kind.name(), r.x + r.w / 2.0, r.y + r.h * 0.3, (r.h * 0.3).min(26.0 * k), WHITE);
+                    pips(r.x + r.w / 2.0 - kind.len() as f32 * r.h * 0.09, r.y + r.h * 0.62, kind.len(), r.h * 0.16, placed);
+                } else {
+                    text_l(kind.name(), r.x + 12.0 * k, r.y + r.h * 0.5, (r.h * 0.52).min(32.0 * k), WHITE);
+                    pips(r.x + r.w - kind.len() as f32 * r.h * 0.36 - 10.0, r.y + r.h * 0.5 - r.h * 0.14, kind.len(), r.h * 0.28, placed);
+                }
+                if !locked && inp.tapped_in(r) && m_.held.is_none() {
+                    let or = m_.placing[i].map(|p| p.1).unwrap_or(m_.last_orient);
+                    m_.placing[i] = None;
+                    m_.held = Some((i as u8, or));
+                    m_.grab = 0;
+                    sfx.push(Sfx::Tap);
+                }
+            }
+
+            // buttons
+            let by = if cols == 5 { tray.y + ch + g * 2.0 } else { tray.y + tray.h * 0.52 };
+            let bh = if cols == 5 { (tray.h - ch - g * 4.0) / 2.0 } else { (tray.h * 0.48 - g * 4.0) / 4.0 };
+            let bh = bh.clamp(44.0, 70.0 * k);
+            let row = |i: usize| Rect::new(tray.x, by + i as f32 * (bh + g), tray.w, bh);
+            let (rot_r, rnd_r, rdy_r, back_r) = if cols == 5 {
+                let bw = (tray.w - g * 3.0) / 4.0;
+                (Rect::new(tray.x, by, bw, bh), Rect::new(tray.x + bw + g, by, bw, bh), Rect::new(tray.x + 2.0 * (bw + g), by, bw, bh), Rect::new(tray.x + 3.0 * (bw + g), by, bw, bh))
+            } else {
+                (row(0), row(1), row(2), row(3))
+            };
+            let all = m_.placing.iter().all(|p| p.is_some());
+            let neutral = Btn { fill: rgb(48, 74, 110), text: WHITE };
+            if button(&inp, rot_r, "Rotate", !locked && m_.held.is_some(), &neutral, bh * 0.4) {
+                do_rotate = true;
+            }
+            if button(&inp, rnd_r, "Randomize", !locked, &neutral, bh * 0.4) {
+                do_random = true;
+            }
+            if button(&inp, rdy_r, if locked { "Waiting…" } else { "READY!" }, !locked && all, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
+                do_ready = true;
+            }
+            if button(&inp, back_r, "Leave", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, bh * 0.4) {
+                do_leave = true;
+            }
+            if locked {
+                let msg = if m_.opp_ready { "Starting..." } else { "Waiting for your opponent to deploy…" };
+                text_c(msg, br.x + br.size / 2.0, br.y + br.size * 0.5, 26.0 * k, Color::new(1.0, 1.0, 1.0, 0.95));
+            }
+            if m_.held.is_some() && !inp.down {
+                text_c("Tap or drag onto your waters  ·  tap a placed ship to rotate it", w / 2.0, h - 14.0 * k, 17.0 * k, alpha(th.dim, 0.9));
+            }
+            if do_rotate {
+                if let Some((id, or)) = m_.held {
+                    m_.held = Some((id, or.flip()));
+                }
+            }
+            if do_random {
+                let mut rng = Rng::new((get_time() * 1e6) as u64);
+                let f = Fleet::random(&mut rng);
+                for (i, s) in f.ships.iter().enumerate() {
+                    m_.placing[i] = Some((s.origin, s.orient));
+                }
+                m_.held = None;
+                m_.pickup = None;
+            }
+            if do_ready {
+                let ships: Vec<Placement> = (0..5).map(|i| {
+                    let (o, or) = m_.placing[i].unwrap();
+                    Placement { id: i as u8, origin: o, orient: or }
+                }).collect();
+                m_.ready_sent = true;
+                net::send(&ClientMsg::PlaceFleet { ships });
+                sfx.push(Sfx::Ready);
+            }
+        }
+        for s in sfx {
+            self.audio.play(s);
+        }
+        {
+            let bs = (46.0 * k).min(br.size * 0.1);
+            self.view_controls(br.x + br.size, br.y + br.size * 1.07 - bs - 4.0, bs);
+        }
+        if do_leave {
+            self.leave_match();
+        }
+    }
+
+    // -------------------------------------------------------------- battle
+
+    fn battle(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let lay0 = self.layout();
+        let area = Rect::new(0.0, lay0.top_h, w, lay0.hud.y - lay0.top_h);
+        if !self.settings_open {
+            self.camera_input(area, &lay0.cam);
+        }
+        let lay = self.layout();
+        let srv_now = self.srv_now();
+        self.draw_battle(&lay, th);
+        let real = self.inp;
+        if self.settings_open {
+            self.inp = Input::default();
+        }
+        self.battle_ui(&lay, th, srv_now);
+        if !self.settings_open {
+            let bs = (lay.top_h * 0.8).max(34.0);
+            self.view_controls(w - 8.0, lay.top_h + 8.0, bs);
+        }
+        self.inp = real;
+        if self.settings_open {
+            draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.62));
+            let k = ui_k();
+            let two = w > h;
+            let pw = if two { (w * 0.95).min(1040.0 * k) } else { (w * 0.92).min(620.0 * k) };
+            let row_h = ((h * 0.6) / if two { 5.8 } else { 10.4 }).clamp(34.0, 76.0 * k);
+            let x = (w - pw) / 2.0;
+            text_c("Settings", w / 2.0, h * 0.08, 36.0 * k, th.text);
+            let _ = self.settings_rows(th, x, h * 0.14, pw, row_h);
+            let bh = (h * 0.075).clamp(44.0, 62.0 * k);
+            if button(&self.inp, Rect::new((w - pw * 0.5) / 2.0, h - bh - 16.0 * k, pw * 0.5, bh), "Close", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.42) {
+                self.settings_open = false;
+            }
+        }
+    }
+
+    fn draw_battle(&self, lay: &Layout, th: &Theme) {
+        let Some(m) = self.m.as_ref() else { return };
+        let t = self.time as f32;
+        let now = self.time;
+        let over = matches!(m.phase, Phase::Over { .. });
+        let cam = &lay.cam;
+        let e = world3d::env(self.theme, th);
+        let console = self.console;
+        let fr_own = cam.frame(Side::Own);
+        let fr_en = cam.frame(Side::Enemy);
+        let lift = if console { 0.12 } else { world3d::TILE_Y };
+
+        let lit = (m.reticle.map(|c| c.y as usize), m.reticle.map(|c| c.x as usize));
+        clear_background(if console { rgb(24, 18, 15) } else { e.horizon });
+        set_camera(&cam.camera3d());
+        let mut mb = Mb::new();
+        if console {
+            if let Some(a) = self.assets.as_ref() {
+                let mut sunk = [false; 5];
+                for s in &m.enemy_sunk {
+                    if (s.id as usize) < 5 {
+                        sunk[s.id as usize] = true;
+                    }
+                }
+                console::draw_scene(&mut mb, cam, a, t, lit.0, lit.1, sunk, self.detail, self.grid, &self.telemetry());
+            }
+        } else if let Some(a) = self.assets.as_ref() {
+            world3d::draw_environment(&mut mb, &a.shaders, cam, &e, t, &[Side::Own, Side::Enemy], self.grid);
+            for side in [Side::Own, Side::Enemy] {
+                world3d::draw_board(&mut mb, cam, side, &e);
+                console::sea_rails(&mut mb, a, cam.origin(side));
+            }
+        }
+
+        // tinted tiles: selected ship + aim footprint
+        if let Some(v) = m.sel.and_then(|i| m.fleet.get(i as usize)) {
+            if !v.is_sunk() && !over {
+                let pulse = 0.3 + 0.12 * (t * 4.0).sin();
+                for c in v.cells() {
+                    world3d::draw_tile(&mut mb, &fr_own, c, Color::new(1.0, 0.85, 0.2, pulse), lift);
+                }
+            }
+        }
+        let reticle_weapon = if m.rules.mode.is_realtime() {
+            m.sel.and_then(|i| m.fleet.get(i as usize)).map(|v| v.kind.weapon()).unwrap_or(Weapon::Single)
+        } else {
+            Weapon::Single
+        };
+        if !over {
+            if let Some(rc) = m.reticle {
+                for &(dx, dy) in weapon_cells(reticle_weapon) {
+                    let c = rc.offset(dx, dy);
+                    if c.in_bounds() {
+                        let a = if (dx, dy) == (0, 0) { 0.5 } else { 0.32 };
+                        world3d::draw_tile(&mut mb, &fr_en, c, Color::new(1.0, 0.25, 0.2, a), lift);
+                    }
+                }
+            }
+        }
+
+        // ships: yours always; the enemy's only on the open-sea boards (the console shows lamps instead)
+        for v in &m.fleet {
+            let up = if console { Vec3::ZERO } else { world3d::ride(cam.origin(Side::Own), v.origin, v.kind.len(), v.orient == Orient::V, t, cam.target) };
+            world3d::draw_ship(&mut mb, fr_own.o + up, v.origin, v.kind, v.orient, v.damage, v.is_sunk(), t, v.id as f32 * 1.7, 1.0, console);
+        }
+        if !console {
+            for s in &m.enemy_sunk {
+                let up = world3d::ride(cam.origin(Side::Enemy), s.origin, s.kind.len(), s.orient == Orient::V, t, cam.target);
+                world3d::draw_ship(&mut mb, fr_en.o + up, s.origin, s.kind, s.orient, 0xFF, true, t, s.id as f32 * 1.7, 1.0, false);
+            }
+            if over {
+                for s in &m.enemy_reveal {
+                    if !m.enemy_sunk.iter().any(|x| x.id == s.id) {
+                        world3d::draw_ship(&mut mb, fr_en.o, s.origin, s.kind, s.orient, 0, false, t, s.id as f32 * 1.7, 1.0, false);
+                    }
+                }
+            }
+        }
+        // pegs stand out of the board along its normal
+        for (marks, side) in [(&m.own_marks, Side::Own), (&m.enemy_marks, Side::Enemy)] {
+            let n = cam.frame(side).n;
+            for (c, mk) in marks.iter() {
+                world3d::draw_peg(&mut mb, cam.cell_center(side, *c), n, mk.hit, (now - mk.born) as f32);
+            }
+        }
+        // wounded ships burn: scorch and embers now, shaded flames once the solid scene is down
+        let mut fires = Vec::new();
+        for v in &m.fleet {
+            for i in 0..v.kind.len() {
+                if v.damage & (1 << i) != 0 {
+                    let c = v.cells()[i as usize];
+                    let dy = if v.is_sunk() { 0.1 } else { 0.4 };
+                    let up = if console { Vec3::ZERO } else { world3d::ride(cam.origin(Side::Own), v.origin, v.kind.len(), v.orient == Orient::V, t, cam.target) };
+                    let pos = cam.cell_center(Side::Own, c) + vec3(0.0, dy, 0.0) + up;
+                    let seed = c.x as f32 * 3.1 + c.y as f32 * 1.3;
+                    world3d::draw_burn(&mut mb, cam, pos, t, seed);
+                    fires.push(fx::Fire { pos, seed, size: if v.is_sunk() { 1.18 } else { 1.45 } });
+                }
+            }
+        }
+        if !console {
+            for s in &m.enemy_sunk {
+                for c in s.cells() {
+                    let pos = cam.cell_center(Side::Enemy, c) + vec3(0.0, 0.06, 0.0);
+                    let seed = c.x as f32 * 3.1 + c.y as f32 * 1.3;
+                    world3d::draw_burn(&mut mb, cam, pos, t, seed);
+                    fires.push(fx::Fire { pos, seed, size: 0.72 });
+                }
+            }
+        }
+        // reticle, queued targets and bombs last (translucent bits)
+        if !over {
+            if let Some(rc) = m.reticle {
+                world3d::draw_reticle(&mut mb, &fr_en, rc, t, lift);
+            }
+            for (_, qc) in &m.queue {
+                world3d::draw_queue_pad(&mut mb, &fr_en, *qc, t, lift);
+            }
+        }
+        for p in &m.projs {
+            if let Some((pos, dir, u)) = Self::bomb_state(p, &m.fleet, cam, now) {
+                if !console {
+                    let ground = vec3(pos.x, 0.1, pos.z);
+                    let alt = (pos.y / 8.0).clamp(0.0, 1.0);
+                    world3d::draw_ground_shadow(&mut mb, ground, 0.32 - alt * 0.15, 0.4 * (1.0 - alt * 0.5));
+                }
+                if self.realistic {
+                    world3d::draw_missile(&mut mb, pos, dir, 2.5, t);
+                    let past: Vec<Vec3> = (0..10).map(|k| Self::bomb_at(p, &m.fleet, cam, (u - k as f32 * 0.016).max(0.0)) - dir.normalize_or_zero() * 1.1).collect();
+                    world3d::draw_missile_glow(&mut mb, cam, pos, dir, &past, t);
+                } else {
+                    for k in 1..9 {
+                        let uu = (u - k as f32 * 0.018).max(0.0);
+                        let tp = Self::bomb_at(p, &m.fleet, cam, uu);
+                        let a = (1.0 - k as f32 / 9.0) * 0.55;
+                        let col = if k < 3 { Color::new(1.0, 0.7, 0.2, a) } else { Color::new(0.75, 0.75, 0.78, a) };
+                        mb.blob(tp, 0.08 + k as f32 * 0.014, col);
+                    }
+                    world3d::draw_bomb(&mut mb, pos, dir, 1.17, t);
+                }
+            }
+        }
+        if self.realistic {
+            self.fx3.draw(&mut mb, cam);
+        }
+        mb.flush();
+        if let Some(a) = self.assets.as_ref() {
+            mb.flush_glass(&a.shaders);
+            let (right, up) = cam.axes();
+            a.shaders.fires(&fires, right, up, t);
+            if self.realistic {
+                a.shaders.blasts(&self.fx3.blasts, right, up, t);
+            }
+        }
+        set_default_camera();
+
+        if console {
+            table::vignette(screen_width(), screen_height());
+            // the target readout on the red display (the rest of the labelling is printed on the panels)
+            let st = console::strip();
+            let dp = cam.project(vec3(st.disp.x, console::STRIP_Y + 0.12, st.disp.y));
+            let cp = cam.cell_px(vec3(st.disp.x, console::STRIP_Y, st.disp.y));
+            let read = match m.reticle {
+                Some(c) => format!("{}{}", (b'A' + c.y as u8) as char, c.x + 1),
+                None => "--".to_string(),
+            };
+            text_c(&read, dp.x, dp.y - cp * 0.15, (cp * 1.0).clamp(14.0, 44.0), rgb(255, 214, 90));
+            let step = if self.strip_letter { "LETTER?" } else { "NUMBER?" };
+            text_c(step, dp.x, dp.y + cp * 0.7, (cp * 0.34).clamp(8.0, 18.0), rgb(255, 150, 120));
+        }
+
+        // queue numbers
+        for (n, (_, qc)) in m.queue.iter().enumerate() {
+            let wp = cam.cell_center(Side::Enemy, *qc) + fr_en.n * 0.5;
+            let p = cam.project(wp);
+            let sz = (cam.cell_px(wp) * 0.7).clamp(14.0, 34.0);
+            text_c(&(n + 1).to_string(), p.x, p.y, sz, rgb(140, 220, 255));
+        }
+
+        // board labels (open-sea style only; the console has them printed on the boards)
+        if !console {
+            for (side, title) in [(Side::Own, "YOUR FLEET"), (Side::Enemy, "ENEMY WATERS")] {
+                let o = cam.origin(side);
+                let cpx = cam.cell_px(vec3(o.x + 5.0, 0.0, o.y + 5.0));
+                let ls = (cpx * 0.42).clamp(10.0, 26.0);
+                for i in 0..10 {
+                    let letter = (b'A' + i as u8) as char;
+                    let p = cam.project(vec3(o.x + i as f32 + 0.5, 0.1, o.y - 0.75));
+                    text_c(&letter.to_string(), p.x, p.y, ls, th.text);
+                    let p = cam.project(vec3(o.x - 0.8, 0.1, o.y + i as f32 + 0.5));
+                    text_c(&(i + 1).to_string(), p.x, p.y, ls, th.text);
+                }
+                let tp = cam.project(vec3(o.x + 5.0, 0.2, o.y - 1.7));
+                let tc = if side == Side::Enemy { rgb(255, 170, 150) } else { th.text };
+                text_c(title, tp.x, tp.y, (cpx * 0.6).clamp(13.0, 30.0), tc);
+            }
+        }
+    }
+
+    fn battle_ui(&mut self, lay: &Layout, th: &Theme, srv_now: u64) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let inp = self.inp;
+        let time = self.time;
+        let mut sends: Vec<ClientMsg> = vec![];
+        let mut sfx: Vec<Sfx> = vec![];
+        let mut leave = false;
+        let mut toggle_sound = false;
+        let mut cycle_view = false;
+        let mut open_settings = false;
+        let mut toast_msg: Option<&'static str> = None;
+        let (queue_on, direct, pan_mode, multi, ctrl) = (self.queueing, self.direct, self.pan_mode, self.multi_touch, self.ctrl_rect);
+        let console = self.console;
+        let mut strip_letter = self.strip_letter;
+        {
+            let m = self.m.as_mut().unwrap();
+            let rt = m.rules.mode.is_realtime();
+            let over = matches!(m.phase, Phase::Over { .. });
+            if over {
+                m.queue.clear();
+            }
+
+            // ---- top bar
+            draw_rectangle(0.0, 0.0, w, lay.top_h, Color::new(0.0, 0.0, 0.0, 0.45));
+            let mode_txt = format!("{} · {}", m.rules.mode.name(), m.code);
+            text_l(&mode_txt, 14.0 * k, lay.top_h * 0.5, (lay.top_h * 0.38).min(24.0 * k), th.dim);
+            let (status, scol) = if over {
+                ("BATTLE OVER".to_string(), th.text)
+            } else if rt {
+                let start = m.fleet.iter().map(|v| v.fire_ready).min().unwrap_or(0);
+                let _ = start;
+                ("REAL-TIME · FIRE AT WILL".to_string(), rgb(255, 200, 80))
+            } else if m.my_turn {
+                ("YOUR TURN".to_string(), rgb(120, 255, 160))
+            } else {
+                ("ENEMY'S TURN".to_string(), rgb(255, 150, 120))
+            };
+            text_c(&status, w / 2.0, lay.top_h * 0.5, (lay.top_h * 0.46).min(30.0 * k), scol);
+            let bsz = lay.top_h * 0.78;
+            let r_exit = Rect::new(w - bsz - 8.0, (lay.top_h - bsz) / 2.0, bsz, bsz);
+            let r_snd = Rect::new(r_exit.x - bsz - 8.0, r_exit.y, bsz, bsz);
+            if button(&inp, r_snd, "", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bsz * 0.5) {
+                toggle_sound = true;
+            }
+            draw_speaker(r_snd, self.audio.enabled);
+            let r_view = Rect::new(r_snd.x - bsz * 2.2 - 8.0, r_snd.y, bsz * 2.2, bsz);
+            if button(&inp, r_view, self.view.label(), true, &Btn { fill: rgb(40, 100, 150), text: WHITE }, bsz * 0.4) {
+                cycle_view = true;
+            }
+            let r_set = Rect::new(r_view.x - bsz * 1.6 - 8.0, r_snd.y, bsz * 1.6, bsz);
+            if button(&inp, r_set, "SET", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bsz * 0.4) {
+                open_settings = true;
+            }
+            if button(&inp, r_exit, "X", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, bsz * 0.5) {
+                leave = true;
+            }
+
+            // ---- banner
+            if let Some((txt, t0, col)) = &m.banner {
+                let age = (time - t0) as f32;
+                if age < 2.6 {
+                    let a = if age < 0.15 { age / 0.15 } else { (1.0 - (age - 1.9) / 0.7).clamp(0.0, 1.0) };
+                    let size = (w * 0.06).clamp(30.0, 56.0 * k) * (1.0 + 0.15 * (1.0 - (age * 5.0).min(1.0)));
+                    let y = lay.top_h + (h - lay.top_h) * 0.07;
+                    text_c(txt, w / 2.0 + 2.0, y + 3.0, size, Color::new(0.0, 0.0, 0.0, 0.6 * a));
+                    text_c(txt, w / 2.0, y, size, alpha(*col, a));
+                }
+            }
+
+            // ---- pointer aiming
+            let floating = if lay.hud.w > lay.hud.h * 6.0 && (over || m.rules.mode.allows_move()) { (lay.hud.h * 0.66).max(40.0) + 8.0 } else { 0.0 };
+            let in_scene = |p: Vec2| p.y > lay.top_h && p.y < lay.hud.y - floating && !ctrl.contains(p);
+            let aim_ok = !over && !pan_mode && !multi && in_scene(inp.press_pos) && lay.cam.cell_at(Side::Enemy, inp.press_pos).is_some();
+            let mut direct_target: Option<Coord> = None;
+            if aim_ok && (inp.down || inp.pressed || inp.released) {
+                if let Some(c) = lay.cam.cell_at(Side::Enemy, inp.pos) {
+                    m.reticle = Some(c);
+                    if direct && inp.released {
+                        direct_target = Some(c);
+                    }
+                }
+            }
+            // console strip: pick a letter, then a number, then FIRE/ENTER (like the real game)
+            let mut strip_fire = false;
+            if console && !over && !pan_mode && !multi && inp.released && in_scene(inp.press_pos) {
+                let st = console::strip();
+                let hit_at = |p: Vec2| st.pick(&lay.cam, p);
+                match (hit_at(inp.press_pos), hit_at(inp.pos)) {
+                    (Some(console::StripHit::Button(a)), Some(console::StripHit::Button(b))) if a == b => {
+                        let cur = m.reticle.unwrap_or(Coord::new(0, 0));
+                        m.reticle = Some(if strip_letter { Coord::new(cur.x, a as i8) } else { Coord::new(a as i8, cur.y) });
+                        strip_letter = !strip_letter;
+                        sfx.push(Sfx::Tap);
+                    }
+                    (Some(console::StripHit::Fire), Some(console::StripHit::Fire)) => strip_fire = true,
+                    (Some(console::StripHit::On), Some(console::StripHit::On)) => toggle_sound = true,
+                    _ => {}
+                }
+            }
+            // tap an own ship to select it
+            if !over && !pan_mode && !multi && inp.released && in_scene(inp.press_pos) {
+                if let (Some(a), Some(b)) = (lay.cam.cell_at(Side::Own, inp.press_pos), lay.cam.cell_at(Side::Own, inp.pos)) {
+                    if a == b {
+                        if let Some(v) = m.fleet.iter().find(|v| !v.is_sunk() && v.cells().contains(&a)) {
+                            m.sel = Some(v.id);
+                            sfx.push(Sfx::Tap);
+                        }
+                    }
+                }
+            }
+
+            // ---- HUD
+            let hud = lay.hud;
+            if console {
+                fill_round(hud.x - 2.0, hud.y - 2.0, hud.w + 4.0, hud.h + 4.0, 18.0, rgb(52, 64, 98));
+                fill_round(hud.x, hud.y, hud.w, hud.h, 16.0, rgb(16, 22, 42));
+                for i in 0..8 {
+                    draw_circle(hud.x + 10.0 + i as f32 * 9.0, hud.y + hud.h - 8.0, 2.0, rgb(8, 10, 18));
+                }
+            } else {
+                fill_round(hud.x, hud.y, hud.w, hud.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.38));
+            }
+            let g = hud.w * 0.008;
+            let single = hud.w > hud.h * 6.0;
+            let cards_w = if single { hud.w * 0.74 } else { hud.w };
+            let cw = (cards_w - g * 6.0) / 5.0;
+            let ch = if single { hud.h - g } else { hud.h * 0.57 };
+            if !m.fleet.is_empty() {
+                for i in 0..5usize {
+                    let r = Rect::new(hud.x + g + i as f32 * (cw + g), hud.y + g, cw, ch - g);
+                    if let Some(v) = m.fleet.get(i) {
+                        draw_card(r, v, th, m.sel == Some(i as u8), srv_now, rt, time, k);
+                        if !over && !v.is_sunk() && inp.tapped_in(r) {
+                            m.sel = Some(i as u8);
+                            sfx.push(Sfx::Tap);
+                        }
+                    }
+                }
+            }
+            // on one row, the hint, move pad and end-of-game buttons float just above the bar
+            let row_h = if single { (hud.h * 0.66).max(40.0) } else { hud.h - ch - g * 1.5 };
+            let row_y = if single { hud.y - row_h - 6.0 } else { hud.y + ch + g * 0.5 };
+
+            if over {
+                let won = m.won.unwrap_or(false);
+                let (t, c) = if m.opp_left { ("Opponent left. You win!", rgb(120, 255, 160)) } else if won { ("VICTORY!", rgb(120, 255, 160)) } else { ("DEFEAT", rgb(255, 110, 100)) };
+                text_c(t, hud.x + hud.w * 0.3, row_y + row_h * 0.5, (row_h * 0.55).min(46.0 * k), c);
+                if button(&inp, Rect::new(hud.x + hud.w * 0.58, row_y, hud.w * 0.38, row_h), "Back to Menu", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, row_h * 0.4) {
+                    leave = true;
+                }
+            } else {
+                // fire
+                let fw = if single { hud.w - cards_w - g } else { (hud.w * 0.3).min(300.0 * k) };
+                let fire_full = Rect::new(hud.x + hud.w - fw - g, if single { hud.y + g } else { row_y }, fw, if single { hud.h - g * 2.0 } else { row_h });
+                let sel_view = m.sel.and_then(|i| m.fleet.get(i as usize)).copied();
+                let turn_view = m.fleet.iter().find(|v| !v.is_sunk()).copied();
+
+                // ---- queued shots fire themselves as soon as their ship (or the turn) is ready
+                if !m.queue.is_empty() {
+                    if rt {
+                        let alive: Vec<bool> = m.fleet.iter().map(|v| !v.is_sunk()).collect();
+                        m.queue.retain(|(sid, _)| alive.get(*sid as usize).copied().unwrap_or(false));
+                        let ready = m.queue.iter().position(|(sid, _)| m.fleet.get(*sid as usize).map(|v| srv_now >= v.fire_ready).unwrap_or(false));
+                        if let Some(i) = ready {
+                            let (sid, target) = m.queue.remove(i);
+                            sends.push(ClientMsg::Fire { ship: sid, target });
+                            if let Some(f) = m.fleet.get_mut(sid as usize) {
+                                f.fire_ready = srv_now + f.kind.weapon().cooldown_ms();
+                            }
+                            sfx.push(Sfx::Tap);
+                        }
+                    } else if m.my_turn && !m.busy {
+                        while !m.queue.is_empty() {
+                            let (sid, target) = m.queue.remove(0);
+                            if m.enemy_marks.contains_key(&target) {
+                                continue; // already shot there
+                            }
+                            let ship = m.fleet.get(sid as usize).filter(|v| !v.is_sunk()).map(|v| v.id).or_else(|| m.fleet.iter().find(|v| !v.is_sunk()).map(|v| v.id));
+                            if let Some(ship) = ship {
+                                sends.push(ClientMsg::Fire { ship, target });
+                                m.busy = true;
+                                sfx.push(Sfx::Tap);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let qlen = m.queue.len();
+
+                let shooter: Option<ShipView> = if rt { sel_view.filter(|v| !v.is_sunk()) } else { sel_view.filter(|v| !v.is_sunk()).or(turn_view) };
+                let ready_now = match shooter {
+                    Some(v) => {
+                        if rt {
+                            srv_now >= v.fire_ready
+                        } else {
+                            m.my_turn && !m.busy
+                        }
+                    }
+                    None => false,
+                };
+                let have_target = m.reticle.is_some();
+                let can_fire = ready_now && have_target;
+                let can_queue = queue_on && !ready_now && shooter.is_some() && have_target && qlen < 2;
+                let enabled = can_fire || can_queue;
+                let (fire_r, clr_r) = if qlen > 0 {
+                    (Rect::new(fire_full.x, fire_full.y, fire_full.w * 0.72, fire_full.h), Some(Rect::new(fire_full.x + fire_full.w * 0.75, fire_full.y, fire_full.w * 0.25, fire_full.h)))
+                } else {
+                    (fire_full, None)
+                };
+                let queue_mode = can_queue && !can_fire;
+                let key_fire = is_key_pressed(KeyCode::Space);
+                let plain_label = if queue_mode { "QUEUE" } else if console { "FIRE/ENTER" } else { "FIRE!" };
+                let fire_label = if rt && sel_view.is_some() { "" } else { plain_label };
+                let fill = if queue_mode { rgb(40, 120, 170) } else { rgb(200, 40, 34) };
+                let label_size = (fire_r.h * 0.42).min(fire_r.w * 0.17);
+                let fire_clicked = button(&inp, fire_r, fire_label, enabled, &Btn { fill, text: WHITE }, label_size);
+                if rt {
+                    if let Some(v) = sel_view {
+                        let wp = v.kind.weapon();
+                        let tc = if enabled { WHITE } else { Color::new(0.8, 0.82, 0.85, 0.8) };
+                        text_c(plain_label, fire_r.x + fire_r.w / 2.0, fire_r.y + fire_r.h * 0.36, (fire_r.h * 0.36).min(fire_r.w * 0.15), tc);
+                        let sub = if queue_mode { format!("{}/2 queued · fires when ready", qlen) } else { format!("{} · {} cells", wp.name(), wp.offsets().len()) };
+                        text_c(&sub, fire_r.x + fire_r.w / 2.0, fire_r.y + fire_r.h * 0.77, (fire_r.h * 0.2).clamp(11.0, 17.0 * k), alpha(tc, 0.9));
+                    }
+                }
+                if let Some(cr) = clr_r {
+                    if button(&inp, cr, "CLR", true, &Btn { fill: rgb(90, 96, 108), text: WHITE }, cr.h * 0.3) {
+                        m.queue.clear();
+                        sfx.push(Sfx::Tap);
+                    }
+                }
+                let want = fire_clicked || (key_fire && enabled) || direct_target.is_some() || strip_fire;
+                if want {
+                    let target = direct_target.or(m.reticle);
+                    match (shooter, target) {
+                        (Some(v), Some(target)) => {
+                            if ready_now {
+                                sends.push(ClientMsg::Fire { ship: v.id, target });
+                                if rt {
+                                    if let Some(f) = m.fleet.get_mut(v.id as usize) {
+                                        f.fire_ready = srv_now + v.kind.weapon().cooldown_ms();
+                                    }
+                                } else {
+                                    m.busy = true;
+                                }
+                            } else if queue_on && qlen < 2 {
+                                m.queue.push((v.id, target));
+                                sfx.push(Sfx::Tap);
+                            } else if direct_target.is_some() {
+                                toast_msg = Some(if queue_on { "Queue is full (2 shots)" } else { "Not ready to fire yet" });
+                            }
+                        }
+                        (None, _) if direct_target.is_some() => {
+                            toast_msg = Some("Select a ship first");
+                        }
+                        _ => {}
+                    }
+                }
+                // movement pad / hint
+                let allows = m.rules.mode.allows_move();
+                if allows {
+                    let bs = row_h.min((fire_r.x - hud.x - g * 3.0) / 5.3);
+                    let can_move = match sel_view {
+                        Some(v) if !v.is_sunk() => {
+                            if rt { srv_now >= v.move_ready } else { m.my_turn && !m.busy }
+                        }
+                        _ => false,
+                    };
+                    let st = Btn { fill: if console { rgb(40, 52, 84) } else { rgb(40, 100, 150) }, text: WHITE };
+                    let mut mv: Option<MoveAction> = None;
+                    let keys = [
+                        (Dir::Left, KeyCode::Left),
+                        (Dir::Up, KeyCode::Up),
+                        (Dir::Down, KeyCode::Down),
+                        (Dir::Right, KeyCode::Right),
+                    ];
+                    for (i, (d, key)) in keys.iter().enumerate() {
+                        let r = Rect::new(hud.x + g + i as f32 * (bs + g * 0.5), row_y, bs, row_h);
+                        let clicked = button(&inp, r, "", can_move, &st, bs * 0.4);
+                        draw_arrow(r, *d, if can_move { if console { rgb(255, 214, 70) } else { WHITE } } else { Color::new(1.0, 1.0, 1.0, 0.4) });
+                        if (clicked || (is_key_pressed(*key) && can_move)) && can_move {
+                            mv = Some(MoveAction::Shift(*d));
+                        }
+                    }
+                    let rr = Rect::new(hud.x + g + 4.0 * (bs + g * 0.5), row_y, bs * 1.3, row_h);
+                    if (button(&inp, rr, "Rotate", can_move, &st, (bs * 0.28).max(13.0)) || (is_key_pressed(KeyCode::R) && can_move)) && can_move {
+                        mv = Some(MoveAction::Rotate);
+                    }
+                    if let (Some(a), Some(v)) = (mv, sel_view) {
+                        sends.push(ClientMsg::Move { ship: v.id, action: a });
+                        if rt {
+                            if let Some(f) = m.fleet.get_mut(v.id as usize) {
+                                f.move_ready = srv_now + m.rules.move_cooldown_ms;
+                            }
+                        } else {
+                            m.busy = true;
+                        }
+                    }
+                    if rt {
+                        if let Some(v) = sel_view {
+                            if srv_now < v.move_ready {
+                                let s = (v.move_ready - srv_now) as f32 / 1000.0;
+                                text_c(&format!("engines {s:.1}s"), hud.x + g + 2.6 * bs, row_y - 4.0, 16.0 * k, alpha(th.dim, 0.9));
+                            }
+                        }
+                    }
+                } else {
+                    let hint = if m.busy {
+                        "Bomb away...".to_string()
+                    } else if m.my_turn {
+                        if direct { "Tap enemy waters to fire!".to_string() } else { "Tap enemy waters to aim, then FIRE!".to_string() }
+                    } else if queue_on {
+                        format!("Enemy aiming · aim and QUEUE up to 2 shots ({}/2)", m.queue.len())
+                    } else {
+                        "Hold fire — enemy is aiming".to_string()
+                    };
+                    let size = (row_h * 0.42).clamp(13.0, 20.0 * k);
+                    let mid = row_y + row_h * if single { 0.74 } else { 0.5 };
+                    if single {
+                        let wide = measure_text(&hint, None, size as u16, 1.0).width;
+                        fill_round(hud.x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0, Color::new(0.0, 0.0, 0.0, 0.55));
+                    }
+                    text_l(&hint, hud.x + if single { 11.0 } else { g * 2.0 }, mid, size, th.text);
+                }
+            }
+            // digits select ships
+            for (i, key) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5].iter().enumerate() {
+                if is_key_pressed(*key) {
+                    if m.fleet.get(i).map(|v| !v.is_sunk()).unwrap_or(false) {
+                        m.sel = Some(i as u8);
+                    }
+                }
+            }
+        }
+        for s in sends {
+            net::send(&s);
+        }
+        for s in sfx {
+            self.audio.play(s);
+        }
+        self.strip_letter = strip_letter;
+        if open_settings {
+            self.settings_open = true;
+        }
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+        if cycle_view {
+            self.view_prev = self.view;
+            self.view = self.view.next();
+            self.view_t0 = self.time;
+        }
+        if toggle_sound {
+            let on = !self.audio.enabled;
+            self.audio.set_enabled(on);
+            net::store_set(net::KEY_SOUND, on as i32);
+        }
+        if leave {
+            self.leave_match();
+        }
+    }
+}
+
+fn ship_cells(kind: ShipKind, o: Coord, or: Orient) -> Vec<Coord> {
+    battleship_core::Ship::new(kind, o, or).cells()
+}
+
+fn ghost_origin(c: Coord, or: Orient, len: i8, grab: i8) -> Coord {
+    match or {
+        Orient::H => Coord::new((c.x - grab).clamp(0, battleship_core::BOARD - len), c.y),
+        Orient::V => Coord::new(c.x, (c.y - grab).clamp(0, battleship_core::BOARD - len)),
+    }
+}
+
+fn can_place_at(placing: &[Option<(Coord, Orient)>; 5], id: usize, o: Coord, or: Orient) -> bool {
+    let cells = ship_cells(ShipKind::ALL[id], o, or);
+    if cells.iter().any(|c| !c.in_bounds()) {
+        return false;
+    }
+    for (j, p) in placing.iter().enumerate() {
+        if j == id {
+            continue;
+        }
+        if let Some((po, por)) = p {
+            let other = ship_cells(ShipKind::ALL[j], *po, *por);
+            if cells.iter().any(|c| other.contains(c)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Column letters, row numbers and a title around a 3D board, drawn in 2D at projected positions.
+fn board_labels(cam: &Cam, side: Side, th: &Theme, title: &str) {
+    let o = cam.origin(side);
+    let cpx = cam.cell_px(vec3(o.x + 5.0, 0.0, o.y + 5.0));
+    let ls = (cpx * 0.42).clamp(10.0, 26.0);
+    for i in 0..10 {
+        let letter = (b'A' + i as u8) as char;
+        let p = cam.project(vec3(o.x + i as f32 + 0.5, 0.1, o.y - 0.75));
+        text_c(&letter.to_string(), p.x, p.y, ls, th.text);
+        let p = cam.project(vec3(o.x - 0.8, 0.1, o.y + i as f32 + 0.5));
+        text_c(&(i + 1).to_string(), p.x, p.y, ls, th.text);
+    }
+    let tp = cam.project(vec3(o.x + 5.0, 0.2, o.y - 1.7));
+    text_c(title, tp.x, tp.y, (cpx * 0.6).clamp(13.0, 30.0), th.text);
+}
+
+fn pips(x: f32, y: f32, n: u8, size: f32, filled: bool) {
+    for i in 0..n {
+        let c = if filled { rgb(90, 220, 140) } else { rgb(200, 210, 222) };
+        draw_rectangle(x + i as f32 * (size + 2.0), y, size, size, c);
+    }
+}
+
+fn draw_speaker(r: Rect, on: bool) {
+    let c = vec2(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let u = r.w.min(r.h) * 0.14;
+    draw_rectangle(c.x - u * 2.2, c.y - u * 0.9, u * 1.4, u * 1.8, WHITE);
+    draw_triangle(c + vec2(-u * 0.8, -u * 0.9), c + vec2(-u * 0.8, u * 0.9), c + vec2(u * 0.9, 0.0) + vec2(0.0, 0.0), WHITE);
+    draw_triangle(c + vec2(-u * 0.8, -u * 0.9), c + vec2(u * 0.9, -u * 2.0), c + vec2(u * 0.9, u * 2.0), WHITE);
+    draw_triangle(c + vec2(-u * 0.8, -u * 0.9), c + vec2(u * 0.9, u * 2.0), c + vec2(-u * 0.8, u * 0.9), WHITE);
+    if on {
+        draw_circle_lines(c.x + u * 0.9, c.y, u * 1.5, 2.0, WHITE);
+    } else {
+        draw_line(c.x - u * 2.4, c.y + u * 2.2, c.x + u * 2.4, c.y - u * 2.2, 3.0, rgb(255, 90, 80));
+    }
+}
+
+fn draw_arrow(r: Rect, d: Dir, col: Color) {
+    let c = vec2(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let s = r.w.min(r.h) * 0.26;
+    let (a, b, cc) = match d {
+        Dir::Up => (c + vec2(0.0, -s), c + vec2(-s, s * 0.8), c + vec2(s, s * 0.8)),
+        Dir::Down => (c + vec2(0.0, s), c + vec2(-s, -s * 0.8), c + vec2(s, -s * 0.8)),
+        Dir::Left => (c + vec2(-s, 0.0), c + vec2(s * 0.8, -s), c + vec2(s * 0.8, s)),
+        Dir::Right => (c + vec2(s, 0.0), c + vec2(-s * 0.8, -s), c + vec2(-s * 0.8, s)),
+    };
+    draw_triangle(a, b, cc, col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card(r: Rect, v: &ShipView, th: &Theme, selected: bool, srv_now: u64, rt: bool, time: f64, k: f32) {
+    let sunk = v.is_sunk();
+    fill_round(r.x, r.y, r.w, r.h, 10.0, if sunk { Color::new(0.2, 0.04, 0.04, 0.85) } else { Color::new(0.03, 0.07, 0.13, 0.82) });
+    if selected && !sunk {
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, th.accent);
+    }
+    // the name leads: as large as the card allows
+    let name = v.kind.name();
+    let mut ns = (r.h * 0.42).min(28.0 * k).max(14.0);
+    let wide = measure_text(name, None, ns as u16, 1.0).width;
+    if wide > r.w * 0.93 {
+        ns *= r.w * 0.93 / wide;
+    }
+    text_c(name, r.x + r.w / 2.0, r.y + r.h * 0.27, ns, if sunk { rgb(255, 120, 110) } else { WHITE });
+    // hit pips
+    let n = v.kind.len();
+    let busy = rt || sunk;
+    let ps = (r.h * if busy { 0.15 } else { 0.2 }).min(r.w / (n as f32 + 2.0));
+    let px = r.x + (r.w - n as f32 * (ps + 2.0)) / 2.0;
+    for i in 0..n {
+        let c = if v.damage & (1 << i) != 0 { rgb(230, 40, 40) } else { rgb(200, 215, 230) };
+        draw_rectangle(px + i as f32 * (ps + 2.0), r.y + r.h * if busy { 0.5 } else { 0.6 }, ps, ps, c);
+    }
+    let by = r.y + r.h * 0.82;
+    let ss = (r.h * 0.22).clamp(10.0, 16.0 * k);
+    if sunk {
+        text_c("SUNK", r.x + r.w / 2.0, by, ss, rgb(255, 120, 110));
+    } else if rt {
+        let cd = v.kind.weapon().cooldown_ms() as f32;
+        let remain = v.fire_ready.saturating_sub(srv_now) as f32;
+        if remain > 0.0 {
+            let frac = (1.0 - remain / cd).clamp(0.0, 1.0);
+            let bw = r.w * 0.84;
+            draw_rectangle(r.x + r.w * 0.08, by - 4.0, bw, 8.0, Color::new(1.0, 1.0, 1.0, 0.15));
+            draw_rectangle(r.x + r.w * 0.08, by - 4.0, bw * frac, 8.0, lerp_c(rgb(255, 150, 40), rgb(255, 230, 90), frac));
+        } else {
+            let p = 0.65 + 0.35 * (time as f32 * 2.0).sin();
+            draw_rectangle(r.x + r.w * 0.08, by - 7.0, r.w * 0.84, 14.0, Color::new(0.3, 1.0, 0.5, 0.2 * p));
+            text_c("READY", r.x + r.w / 2.0, by, ss * 0.9, rgb(120, 255, 160));
+        }
+    }
+}
+
+fn wrap_text(s: &str, x: f32, y: f32, max_w: f32, size: f32, col: Color) {
+    let mut line = String::new();
+    let mut yy = y;
+    for word in s.split_whitespace() {
+        let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if measure_text(&trial, None, size as u16, 1.0).width > max_w && !line.is_empty() {
+            draw_text(&line, x, yy, size, col);
+            yy += size * 1.25;
+            line = word.to_string();
+        } else {
+            line = trial;
+        }
+    }
+    if !line.is_empty() {
+        draw_text(&line, x, yy, size, col);
+    }
+}
+
+fn draw_grid(br: &BoardRect, th: &Theme, title: &str, enemy: bool) {
+    let pad = br.cell * 0.28;
+    let full = br.full();
+    fill_round(full.x - pad + 3.0, full.y - pad + 5.0, full.w + 2.0 * pad, full.h + 2.0 * pad, 14.0, Color::new(0.0, 0.0, 0.0, 0.35));
+    fill_round(full.x - pad, full.y - pad, full.w + 2.0 * pad, full.h + 2.0 * pad, 14.0, if enemy { lerp_c(th.frame, rgb(120, 20, 20), 0.35) } else { th.frame });
+    let tsz = (br.hdr * 0.95).max(12.0);
+    text_l(title, br.x + br.lab, br.y + br.hdr * 0.55, tsz, th.text);
+    for y in 0..10 {
+        for x in 0..10 {
+            let c = if (x + y) % 2 == 0 { th.cell } else { th.cell_alt };
+            draw_rectangle(br.origin.x + x as f32 * br.cell, br.origin.y + y as f32 * br.cell, br.cell + 0.5, br.cell + 0.5, c);
+        }
+    }
+    for i in 0..=10 {
+        let o = i as f32 * br.cell;
+        draw_line(br.origin.x + o, br.origin.y, br.origin.x + o, br.origin.y + br.cell * 10.0, 1.0, th.line);
+        draw_line(br.origin.x, br.origin.y + o, br.origin.x + br.cell * 10.0, br.origin.y + o, 1.0, th.line);
+    }
+    let ls = (br.lab * 0.78).max(11.0);
+    for i in 0..10 {
+        let letter = (b'A' + i as u8) as char;
+        text_c(&letter.to_string(), br.origin.x + (i as f32 + 0.5) * br.cell, br.origin.y - br.lab * 0.45, ls, th.dim);
+        text_c(&(i + 1).to_string(), br.origin.x - br.lab * 0.5, br.origin.y + (i as f32 + 0.5) * br.cell, ls, th.dim);
+    }
+}

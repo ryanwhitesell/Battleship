@@ -1,0 +1,9 @@
+{
+  "name": "Battleship",
+  "short_name": "Battleship",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#0a2a4a",
+  "theme_color": "#0a2a4a"
+}

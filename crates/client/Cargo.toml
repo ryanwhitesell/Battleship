@@ -1,0 +1,13 @@
+[package]
+name = "battleship-client"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "battleship"
+path = "src/main.rs"
+
+[dependencies]
+battleship-core = { path = "../core" }
+macroquad = { version = "0.4", features = ["audio"] }
+serde_json = "1"

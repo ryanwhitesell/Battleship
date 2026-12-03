@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Battleship</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0a2a4a">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="data:,">
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #0a2a4a;
+      overscroll-behavior: none;
+      -webkit-user-select: none; user-select: none;
+      -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+    }
+    * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    ::selection { background: transparent; }
+    #glcanvas {
+      display: block; width: 100%; height: 100%;
+      touch-action: none; outline: none;
+    }
+    #loading {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      font: 600 22px system-ui, sans-serif; color: #cfe8ff; letter-spacing: .1em;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glcanvas" tabindex="1"></canvas>
+  <div id="loading">LOADING…</div>
+  <script src="mq_js_bundle.js"></script>
+  <script>
+    // Right-drag turns the camera, so the browser must never answer it with a menu or a selection.
+    ["contextmenu", "selectstart", "dragstart", "copy", "cut"].forEach(function (type) {
+      window.addEventListener(type, function (e) { e.preventDefault(); }, { capture: true });
+    });
+    window.addEventListener("mousedown", function (e) {
+      if (e.button !== 0) e.preventDefault();
+      var s = window.getSelection && window.getSelection();
+      if (s) s.removeAllRanges();
+    }, { capture: true });
+    load("battleship.wasm");
+    // The game draws its own UI; just remove the HTML loading label shortly after start.
+    function hideLoading() { var l = document.getElementById("loading"); if (l) l.style.display = "none"; }
+    setTimeout(hideLoading, 1500);
+    window.addEventListener("pointerdown", hideLoading, { once: true });
+  </script>
+</body>
+</html>

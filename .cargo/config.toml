@@ -1,0 +1,4 @@
+# Macroquad/miniquad and our own bs_* functions are imported from the JS
+# loader at run time, so the wasm linker must leave them undefined.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--allow-undefined"]
