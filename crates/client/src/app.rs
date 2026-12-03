@@ -84,6 +84,15 @@ struct Match {
     pickup: Option<(u8, Coord, Coord, Orient)>,
     ghost: Option<Coord>,
     last_orient: Orient,
+    /// Latest fire order of each of your ships: target and when it was given.
+    gun_orders: HashMap<u8, (Coord, f64)>,
+    /// When each ship went down, keyed by (enemy?, ship id).
+    sunk_at: HashMap<(bool, u8), f64>,
+    your_shots: Vec<bool>,
+    their_shots: Vec<bool>,
+    battle_began: f64,
+    over_at: Option<f64>,
+    summary_hidden: bool,
 }
 
 impl Match {
@@ -115,6 +124,13 @@ impl Match {
             pickup: None,
             ghost: None,
             last_orient: Orient::H,
+            gun_orders: HashMap::new(),
+            sunk_at: HashMap::new(),
+            your_shots: vec![],
+            their_shots: vec![],
+            battle_began: 0.0,
+            over_at: None,
+            summary_hidden: false,
         }
     }
 }
@@ -211,6 +227,17 @@ pub struct App {
     yaw: f32,
     pitch_off: f32,
     strip_letter: bool,
+}
+
+/// Seconds your turrets spend swinging onto a target before the shell leaves.
+const GUN_TRAIN: f32 = 0.45;
+
+/// How long a ship takes to settle once sunk.
+const SINK_TIME: f32 = 4.5;
+
+fn ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 fn ui_k() -> f32 {
@@ -764,6 +791,7 @@ impl App {
                 if let Some(m) = self.m.as_mut() {
                     m.phase = p;
                     if p == Phase::Battle {
+                        m.battle_began = now;
                         m.banner = Some(("BATTLE STATIONS!".into(), now, rgb(255, 200, 60)));
                         self.audio.play(Sfx::Ready);
                     }
@@ -783,6 +811,7 @@ impl App {
                 if let Some(m) = self.m.as_mut() {
                     m.opp_left = true;
                     m.won = Some(true);
+                    m.over_at.get_or_insert(now);
                     m.banner = Some(("Opponent left the battle".into(), now, rgb(255, 220, 120)));
                 }
             }
@@ -822,6 +851,17 @@ impl App {
                         });
                     }
                     if by_you {
+                        // in turn-based play the whole fleet trains on the target; in real time
+                        // only the ship that fired does
+                        if let (Some(s), Some(t)) = (ship, targets.first()) {
+                            if m.rules.mode.is_realtime() {
+                                m.gun_orders.insert(s, (*t, now));
+                            } else {
+                                for v in m.fleet.iter().filter(|v| !v.is_sunk()) {
+                                    m.gun_orders.insert(v.id, (*t, now));
+                                }
+                            }
+                        }
                         m.busy = !m.rules.mode.is_realtime();
                     }
                 }
@@ -834,6 +874,7 @@ impl App {
             ServerMsg::GameOver { you_won, enemy } => {
                 if let Some(m) = self.m.as_mut() {
                     m.won = Some(you_won);
+                    m.over_at.get_or_insert(now);
                     m.enemy_reveal = enemy;
                     m.busy = false;
                     m.banner = Some((if you_won { "VICTORY!" } else { "DEFEAT" }.into(), now, if you_won { rgb(120, 255, 160) } else { rgb(255, 110, 100) }));
@@ -867,6 +908,11 @@ impl App {
             let (pos, cell) = (lay.cam.project(wc), lay.cam.cell_px(wc));
             let marks = if by_you { &mut m.enemy_marks } else { &mut m.own_marks };
             marks.insert(c.coord, Mark { hit: c.hit, born: now });
+            if by_you {
+                m.your_shots.push(c.hit);
+            } else {
+                m.their_shots.push(c.hit);
+            }
             if c.hit {
                 any_hit = true;
                 if self.realistic {
@@ -888,6 +934,16 @@ impl App {
         }
         self.audio.play(Sfx::Peg);
         for s in &sunk {
+            m.sunk_at.insert((by_you, s.id), now);
+            // magazines going up along the hull, then the sea closing over
+            for (i, c) in s.cells().into_iter().enumerate() {
+                let n = lay.cam.frame(side).n;
+                let at = lay.cam.cell_center(side, c) + n * 0.25;
+                if self.realistic {
+                    self.fx3.blasts.push(fx::Blast { pos: at, n, age: -0.3 - i as f32 * 0.38, life: 2.4, seed: i as f32 * 3.7 + s.id as f32, water: false });
+                    self.fx3.blasts.push(fx::Blast { pos: at, n, age: -2.4 - i as f32 * 0.3, life: 1.6, seed: i as f32 * 5.1, water: true });
+                }
+            }
             if by_you {
                 m.enemy_sunk.push(*s);
                 m.banner = Some((format!("Enemy {} sunk!", s.kind.name()), now, rgb(120, 255, 160)));
@@ -967,11 +1023,13 @@ impl App {
 
     /// Position, heading and progress of a bomb, or None while it is still queued.
     fn bomb_state(p: &Proj, fleet: &[ShipView], cam: &Cam, now: f64) -> Option<(Vec3, Vec3, f32)> {
-        let age = (now - p.born) as f32 - p.delay;
+        // your guns take a moment to train; the shell still lands when the server says
+        let train = if p.by_you && p.ship.is_some() { (p.dur * 0.3).min(GUN_TRAIN) } else { 0.0 };
+        let age = (now - p.born) as f32 - p.delay - train;
         if age < 0.0 {
             return None;
         }
-        let u = (age / p.dur).clamp(0.0, 1.0);
+        let u = (age / (p.dur - train).max(0.1)).clamp(0.0, 1.0);
         let pos = Self::bomb_at(p, fleet, cam, u);
         let dir = Self::bomb_at(p, fleet, cam, (u + 0.01).min(1.0)) - Self::bomb_at(p, fleet, cam, (u - 0.01).max(0.0));
         Some((pos, dir, u))
@@ -1469,6 +1527,7 @@ impl App {
         }
         self.battle_ui(&lay, th, srv_now);
         if !self.settings_open {
+            self.summary(&lay, th);
             let bs = (lay.top_h * 0.8).max(34.0);
             self.view_controls(w - 8.0, lay.top_h + 8.0, bs);
         }
@@ -1486,6 +1545,93 @@ impl App {
             if button(&self.inp, Rect::new((w - pw * 0.5) / 2.0, h - bh - 16.0 * k, pw * 0.5, bh), "Close", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.42) {
                 self.settings_open = false;
             }
+        }
+    }
+
+    /// The after-action report: shown once the wrecks have settled, and dismissible.
+    fn summary(&mut self, lay: &Layout, th: &Theme) {
+        let (inp, now) = (self.inp, self.time);
+        let (w, k) = (screen_width(), ui_k());
+        let Some(m) = self.m.as_mut() else { return };
+        if !matches!(m.phase, Phase::Over { .. }) {
+            return;
+        }
+        let Some(t0) = m.over_at else { return };
+        if now - t0 < 4.0 {
+            return;
+        }
+        let navy = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        if m.summary_hidden {
+            let r = Rect::new(w * 0.5 - 90.0 * k, lay.top_h + 8.0, 180.0 * k, 40.0 * k);
+            if button(&inp, r, "Battle report", true, &navy, r.h * 0.45) {
+                m.summary_hidden = false;
+            }
+            return;
+        }
+        let tally = |shots: &[bool]| {
+            let hits = shots.iter().filter(|h| **h).count();
+            let (mut best, mut run) = (0, 0);
+            for h in shots {
+                run = if *h { run + 1 } else { 0 };
+                best = best.max(run);
+            }
+            let rate = if shots.is_empty() { 0.0 } else { hits as f32 / shots.len() as f32 };
+            (shots.len(), hits, rate, best)
+        };
+        let you = tally(&m.your_shots);
+        let them = tally(&m.their_shots);
+        let lost = m.fleet.iter().filter(|v| v.is_sunk()).count();
+        let secs = (t0 - m.battle_began).max(0.0) as u32;
+        let rank = match you.2 {
+            r if r >= 0.5 => "Gunnery rating: ADMIRAL",
+            r if r >= 0.35 => "Gunnery rating: CAPTAIN",
+            r if r >= 0.22 => "Gunnery rating: LIEUTENANT",
+            _ => "Gunnery rating: CADET",
+        };
+        let area_h = lay.hud.y - lay.top_h;
+        let ph = (area_h * 0.86).min(470.0 * k);
+        let pw = (w * 0.92).min(560.0 * k);
+        let (x, y) = ((w - pw) / 2.0, lay.top_h + (area_h - ph) / 2.0);
+        fill_round(x - 3.0, y - 3.0, pw + 6.0, ph + 6.0, 18.0, rgb(190, 152, 76));
+        fill_round(x, y, pw, ph, 16.0, Color::new(0.03, 0.06, 0.12, 0.95));
+        let line = ph / 11.6;
+        let big = (line * 0.8).min(34.0 * k);
+        let small = (line * 0.5).min(21.0 * k);
+        let won = m.won.unwrap_or(false);
+        text_c(if won { "VICTORY REPORT" } else { "DEFEAT REPORT" }, x + pw / 2.0, y + line * 0.8, big, if won { rgb(120, 255, 160) } else { rgb(255, 120, 108) });
+        text_c(&format!("Battle time {}:{:02}", secs / 60, secs % 60), x + pw / 2.0, y + line * 1.65, small, th.dim);
+        let cols = [x + pw * 0.07, x + pw * 0.62, x + pw * 0.84];
+        text_c("YOU", cols[1], y + line * 2.55, small, rgb(255, 214, 120));
+        text_c("ENEMY", cols[2], y + line * 2.55, small, rgb(255, 214, 120));
+        let rows = [
+            ("Squares fired on", you.0.to_string(), them.0.to_string()),
+            ("Hits", you.1.to_string(), them.1.to_string()),
+            ("Misses", (you.0 - you.1).to_string(), (them.0 - them.1).to_string()),
+            ("Accuracy", format!("{:.0}%", you.2 * 100.0), format!("{:.0}%", them.2 * 100.0)),
+            ("Longest hit streak", you.3.to_string(), them.3.to_string()),
+            ("Ships sunk", m.enemy_sunk.len().to_string(), lost.to_string()),
+        ];
+        for (i, (label, a, b)) in rows.iter().enumerate() {
+            let ry = y + line * (3.45 + i as f32 * 0.88);
+            if i % 2 == 0 {
+                draw_rectangle(x + pw * 0.035, ry - line * 0.42, pw * 0.93, line * 0.86, Color::new(1.0, 1.0, 1.0, 0.05));
+            }
+            text_l(label, cols[0], ry, small, WHITE);
+            text_c(a, cols[1], ry, small, WHITE);
+            text_c(b, cols[2], ry, small, WHITE);
+        }
+        // accuracy bar
+        let by = y + line * 8.75;
+        draw_rectangle(cols[0], by, pw * 0.86, line * 0.22, Color::new(1.0, 1.0, 1.0, 0.12));
+        draw_rectangle(cols[0], by, pw * 0.86 * you.2 * ease(((now - t0) as f32 - 4.0) / 1.2), line * 0.22, rgb(90, 232, 128));
+        text_c(rank, x + pw / 2.0, by + line * 0.72, small, rgb(255, 214, 120));
+        let bh = (line * 1.1).min(52.0 * k);
+        let by = y + ph - bh - line * 0.25;
+        if button(&inp, Rect::new(x + pw * 0.06, by, pw * 0.42, bh), "View board", true, &navy, bh * 0.42) {
+            m.summary_hidden = true;
+        }
+        if button(&inp, Rect::new(x + pw * 0.52, by, pw * 0.42, bh), "Back to Menu", true, &Btn { fill: rgb(200, 40, 34), text: WHITE }, bh * 0.42) {
+            self.leave_match();
         }
     }
 
@@ -1549,22 +1695,73 @@ impl App {
             }
         }
 
-        // ships: yours always; the enemy's only on the open-sea boards (the console shows lamps instead)
+        // your ships: guns train on whatever they were last ordered to fire on, and wrecks settle
+        let sinking = |enemy: bool, id: u8| m.sunk_at.get(&(enemy, id)).map_or(1.0, |t0| ((now - t0) as f32 - 0.7) / SINK_TIME).clamp(0.0, 1.0);
         for v in &m.fleet {
-            let up = if console { Vec3::ZERO } else { world3d::ride(cam.origin(Side::Own), v.origin, v.kind.len(), v.orient == Orient::V, t, cam.target) };
-            world3d::draw_ship(&mut mb, fr_own.o + up, v.origin, v.kind, v.orient, v.damage, v.is_sunk(), t, v.id as f32 * 1.7, 1.0, console);
-        }
-        if !console {
-            for s in &m.enemy_sunk {
-                let up = world3d::ride(cam.origin(Side::Enemy), s.origin, s.kind.len(), s.orient == Orient::V, t, cam.target);
-                world3d::draw_ship(&mut mb, fr_en.o + up, s.origin, s.kind, s.orient, 0xFF, true, t, s.id as f32 * 1.7, 1.0, false);
+            let vertical = v.orient == Orient::V;
+            let up = if console { Vec3::ZERO } else { world3d::ride(cam.origin(Side::Own), v.origin, v.kind.len(), vertical, t, cam.target) };
+            let order = m.gun_orders.get(&v.id).filter(|_| !v.is_sunk()).and_then(|&(c, t0)| {
+                let age = (now - t0) as f32;
+                (age < 3.6).then(|| world3d::Gun {
+                    target: cam.cell_center(Side::Enemy, c),
+                    swing: ease(age / (GUN_TRAIN * 0.9)) * (1.0 - ease((age - 2.6) / 1.0)),
+                    recoil: if age >= GUN_TRAIN { (-(age - GUN_TRAIN) * 3.2).exp() } else { 0.0 },
+                    flash: if (GUN_TRAIN..GUN_TRAIN + 0.22).contains(&age) { 1.0 - (age - GUN_TRAIN) / 0.22 } else { 0.0 },
+                })
+            });
+            world3d::set_gun(order);
+            if v.is_sunk() {
+                let corner = fr_own.o + up + vec3(v.origin.x as f32, 0.0, v.origin.y as f32);
+                // the open sea already draws a wreck low in the water, so raise it back and let it go down
+                let p = sinking(false, v.id);
+                let raise = if console { 0.0 } else { 0.4 * (1.0 - ease(p)) };
+                let drop = if console { 0.42 } else { 0.22 };
+                mb.warp = Some(Mat4::from_translation(Vec3::Y * raise) * world3d::sink_warp(corner, v.kind.len(), vertical, p, drop, v.id as f32 * 3.0 + 1.0));
             }
-            if over {
-                for s in &m.enemy_reveal {
-                    if !m.enemy_sunk.iter().any(|x| x.id == s.id) {
-                        world3d::draw_ship(&mut mb, fr_en.o, s.origin, s.kind, s.orient, 0, false, t, s.id as f32 * 1.7, 1.0, false);
+            world3d::draw_ship(&mut mb, fr_own.o + up, v.origin, v.kind, v.orient, v.damage, v.is_sunk(), t, v.id as f32 * 1.7, 1.0, console);
+            mb.warp = None;
+            world3d::set_gun(None);
+            if let Some(t0) = m.sunk_at.get(&(false, v.id)) {
+                let at: Vec<Vec3> = v.cells().iter().map(|c| cam.cell_center(Side::Own, *c)).collect();
+                world3d::draw_sinking(&mut mb, cam, &at, fr_own.n, (now - t0) as f32 - 0.4);
+            }
+        }
+        // the enemy: wrecks as you sink them, and the survivors once the battle is decided
+        let mut shown: Vec<(ShipReveal, bool, f32)> = m.enemy_sunk.iter().map(|s| (*s, true, 1.0)).collect();
+        if let Some(t0) = m.over_at {
+            for s in &m.enemy_reveal {
+                if !m.enemy_sunk.iter().any(|x| x.id == s.id) {
+                    let risen = ease(((now - t0) as f32 - 0.8 - s.id as f32 * 0.35) / 1.1);
+                    if risen > 0.0 {
+                        shown.push((*s, false, risen));
                     }
                 }
+            }
+        }
+        for (s, wreck, risen) in &shown {
+            let vertical = s.orient == Orient::V;
+            let p = if *wreck { sinking(true, s.id) } else { 0.0 };
+            let seed = s.id as f32 * 3.0 + 2.0;
+            let corner = vec3(s.origin.x as f32, 0.0, s.origin.y as f32);
+            if console {
+                // laid onto the upright board: its water plane becomes the face of the lid
+                let face = Mat4::from_cols(fr_en.u.extend(0.0), (fr_en.n * 0.8).extend(0.0), fr_en.v.extend(0.0), (fr_en.o + fr_en.n * 0.05).extend(1.0));
+                let sunk_in = Mat4::from_translation(Vec3::Y * (-(1.0 - risen) * 1.1));
+                let heel = if *wreck { world3d::sink_warp(corner, s.kind.len(), vertical, p, 0.3, seed) } else { Mat4::IDENTITY };
+                mb.warp = Some(face * sunk_in * heel);
+                world3d::draw_ship(&mut mb, Vec3::ZERO, s.origin, s.kind, s.orient, if *wreck { 0xFF } else { 0 }, *wreck, t, s.id as f32 * 1.7, 1.0, true);
+            } else {
+                let up = world3d::ride(cam.origin(Side::Enemy), s.origin, s.kind.len(), vertical, t, cam.target) - Vec3::Y * ((1.0 - risen) * 1.2);
+                if *wreck {
+                    let raise = Mat4::from_translation(Vec3::Y * (0.4 * (1.0 - ease(p))));
+                    mb.warp = Some(raise * world3d::sink_warp(fr_en.o + up + corner, s.kind.len(), vertical, p, 0.22, seed));
+                }
+                world3d::draw_ship(&mut mb, fr_en.o + up, s.origin, s.kind, s.orient, if *wreck { 0xFF } else { 0 }, *wreck, t, s.id as f32 * 1.7, 1.0, false);
+            }
+            mb.warp = None;
+            if let Some(t0) = m.sunk_at.get(&(true, s.id)) {
+                let at: Vec<Vec3> = s.cells().iter().map(|c| cam.cell_center(Side::Enemy, *c)).collect();
+                world3d::draw_sinking(&mut mb, cam, &at, fr_en.n, (now - t0) as f32 - 0.4);
             }
         }
         // pegs stand out of the board along its normal
@@ -1616,8 +1813,8 @@ impl App {
                     world3d::draw_ground_shadow(&mut mb, ground, 0.32 - alt * 0.15, 0.4 * (1.0 - alt * 0.5));
                 }
                 if self.realistic {
-                    world3d::draw_missile(&mut mb, pos, dir, 2.5, t);
-                    let past: Vec<Vec3> = (0..10).map(|k| Self::bomb_at(p, &m.fleet, cam, (u - k as f32 * 0.016).max(0.0)) - dir.normalize_or_zero() * 1.1).collect();
+                    world3d::draw_missile(&mut mb, pos, dir, 1.55, t);
+                    let past: Vec<Vec3> = (0..10).map(|k| Self::bomb_at(p, &m.fleet, cam, (u - k as f32 * 0.016).max(0.0)) - dir.normalize_or_zero() * 0.68).collect();
                     world3d::draw_missile_glow(&mut mb, cam, pos, dir, &past, t);
                 } else {
                     for k in 1..9 {
@@ -1625,9 +1822,9 @@ impl App {
                         let tp = Self::bomb_at(p, &m.fleet, cam, uu);
                         let a = (1.0 - k as f32 / 9.0) * 0.55;
                         let col = if k < 3 { Color::new(1.0, 0.7, 0.2, a) } else { Color::new(0.75, 0.75, 0.78, a) };
-                        mb.blob(tp, 0.08 + k as f32 * 0.014, col);
+                        mb.blob(tp, 0.055 + k as f32 * 0.01, col);
                     }
-                    world3d::draw_bomb(&mut mb, pos, dir, 1.17, t);
+                    world3d::draw_bomb(&mut mb, pos, dir, 0.8, t);
                 }
             }
         }
@@ -1759,7 +1956,7 @@ impl App {
             }
 
             // ---- pointer aiming
-            let floating = if lay.hud.w > lay.hud.h * 6.0 && (over || m.rules.mode.allows_move()) { (lay.hud.h * 0.66).max(40.0) + 8.0 } else { 0.0 };
+            let floating = if lay.hud.w > lay.hud.h * 6.0 && !over && m.rules.mode.allows_move() { (lay.hud.h * 0.66).max(40.0) + 8.0 } else { 0.0 };
             let in_scene = |p: Vec2| p.y > lay.top_h && p.y < lay.hud.y - floating && !ctrl.contains(p);
             let aim_ok = !over && !pan_mode && !multi && in_scene(inp.press_pos) && lay.cam.cell_at(Side::Enemy, inp.press_pos).is_some();
             let mut direct_target: Option<Coord> = None;
@@ -1816,7 +2013,7 @@ impl App {
             let cards_w = if single { hud.w * 0.74 } else { hud.w };
             let cw = (cards_w - g * 6.0) / 5.0;
             let ch = if single { hud.h - g } else { hud.h * 0.57 };
-            if !m.fleet.is_empty() {
+            if !m.fleet.is_empty() && !(single && over) {
                 for i in 0..5usize {
                     let r = Rect::new(hud.x + g + i as f32 * (cw + g), hud.y + g, cw, ch - g);
                     if let Some(v) = m.fleet.get(i) {
@@ -1831,6 +2028,7 @@ impl App {
             // on one row, the hint, move pad and end-of-game buttons float just above the bar
             let row_h = if single { (hud.h * 0.66).max(40.0) } else { hud.h - ch - g * 1.5 };
             let row_y = if single { hud.y - row_h - 6.0 } else { hud.y + ch + g * 0.5 };
+            let (row_y, row_h) = if single && over { (hud.y + g, hud.h - g * 2.0) } else { (row_y, row_h) };
 
             if over {
                 let won = m.won.unwrap_or(false);

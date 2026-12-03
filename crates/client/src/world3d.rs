@@ -381,6 +381,8 @@ pub struct Mb {
     glass: Vec<(Vec<Vertex>, Vec<u16>)>,
     /// While set, everything added is scaled by the factor about the point.
     pub grow: Option<(Vec3, f32)>,
+    /// While set, everything added is moved through this transform first.
+    pub warp: Option<Mat4>,
 }
 
 pub fn lit(base: Color, n: Vec3, glow: f32) -> Color {
@@ -418,7 +420,7 @@ pub fn basis(d: Vec3) -> (Vec3, Vec3) {
 
 impl Mb {
     pub fn new() -> Self {
-        Mb { v: Vec::with_capacity(8192), i: Vec::with_capacity(12288), tex: None, tex_id: None, glass: Vec::new(), grow: None }
+        Mb { v: Vec::with_capacity(8192), i: Vec::with_capacity(12288), tex: None, tex_id: None, glass: Vec::new(), grow: None, warp: None }
     }
 
     pub fn flush(&mut self) {
@@ -440,11 +442,12 @@ impl Mb {
         if !fits {
             self.glass.push((Vec::with_capacity(1600), Vec::with_capacity(4500)));
         }
-        let grow = self.grow;
+        let (grow, warp) = (self.grow, self.warp);
         if let Some((v, i)) = self.glass.last_mut() {
             let base = v.len() as u16;
             v.extend(points.iter().map(|(p, c)| {
-                let p = grow.map_or(*p, |(o, k)| o + (*p - o) * k);
+                let p = warp.map_or(*p, |m| m.transform_point3(*p));
+                let p = grow.map_or(p, |(o, k)| o + (p - o) * k);
                 Vertex::new(p.x, p.y, p.z, 0.0, 0.0, *c)
             }));
             i.extend(indices.iter().map(|k| base + k));
@@ -457,6 +460,7 @@ impl Mb {
     }
 
     fn place(&self, p: Vec3) -> Vec3 {
+        let p = self.warp.map_or(p, |m| m.transform_point3(p));
         match self.grow {
             Some((c, k)) => c + (p - c) * k,
             None => p,
@@ -1046,6 +1050,40 @@ fn hull_width(s: f32, hw: f32) -> f32 {
     hw * (1.0 - bow.powf(2.2)) * (0.78 + 0.22 * (stern * (2.0 - stern)))
 }
 
+/// A fire order for the guns of the ship being drawn.
+#[derive(Clone, Copy)]
+pub struct Gun {
+    /// World point being fired on.
+    pub target: Vec3,
+    /// 0 at rest, 1 trained on the target.
+    pub swing: f32,
+    pub recoil: f32,
+    pub flash: f32,
+}
+
+thread_local! {
+    static GUN: std::cell::Cell<Option<Gun>> = std::cell::Cell::new(None);
+}
+
+/// Sets the order picked up by the next ships drawn; `None` stands the guns down.
+pub fn set_gun(g: Option<Gun>) {
+    GUN.with(|c| c.set(g));
+}
+
+/// A box with its own axes: `a` along, `b` up, `c` across, each already scaled to half size.
+fn oriented(mb: &mut Mb, o: Vec3, a: Vec3, b: Vec3, c: Vec3, col: Color) {
+    let p = |x: f32, y: f32, z: f32| o + a * x + b * y + c * z;
+    for (q, n) in [
+        ([p(-1.0, 1.0, -1.0), p(1.0, 1.0, -1.0), p(1.0, 1.0, 1.0), p(-1.0, 1.0, 1.0)], b),
+        ([p(1.0, -1.0, -1.0), p(1.0, -1.0, 1.0), p(1.0, 1.0, 1.0), p(1.0, 1.0, -1.0)], a),
+        ([p(-1.0, -1.0, -1.0), p(-1.0, -1.0, 1.0), p(-1.0, 1.0, 1.0), p(-1.0, 1.0, -1.0)], -a),
+        ([p(-1.0, -1.0, 1.0), p(1.0, -1.0, 1.0), p(1.0, 1.0, 1.0), p(-1.0, 1.0, 1.0)], c),
+        ([p(-1.0, -1.0, -1.0), p(1.0, -1.0, -1.0), p(1.0, 1.0, -1.0), p(-1.0, 1.0, -1.0)], -c),
+    ] {
+        mb.quad_n(q, col, 0.0, n);
+    }
+}
+
 /// Everything needed to emit one ship's geometry.
 struct Sx<'a> {
     mb: &'a mut Mb,
@@ -1113,20 +1151,70 @@ impl<'a> Sx<'a> {
         let p = [self.p(pts[0].0, pts[0].1, pts[0].2), self.p(pts[1].0, pts[1].1, pts[1].2), self.p(pts[2].0, pts[2].1, pts[2].2), self.p(pts[3].0, pts[3].1, pts[3].2)];
         self.mb.quad_n(p, c, 0.0, Vec3::Y);
     }
-    /// Gun turret: rotating base, armoured shield and `n` barrels pointing along `dir` (+1 bow, -1 stern).
+    /// Where a mounting at `pivot` points: its rest bearing with a slow search, swung onto any
+    /// fire order. Returns the barrel direction and the level heading.
+    fn aim(&self, pivot: Vec3, rest: Vec3) -> (Vec3, Vec3) {
+        let mut yaw = rest.z.atan2(rest.x) + (self.t * 0.35 + pivot.x * 1.7 + pivot.z).sin() * 0.14;
+        let mut lift = 0.04f32;
+        if let Some(g) = GUN.with(|c| c.get()) {
+            let d = g.target - pivot;
+            let turn = (d.z.atan2(d.x) - yaw + PI).rem_euclid(TAU) - PI;
+            yaw += turn * g.swing;
+            let want = d.y.atan2((d.x * d.x + d.z * d.z).sqrt()).clamp(0.22, 0.85);
+            lift += (want - lift) * g.swing;
+        }
+        let heading = vec3(yaw.cos(), 0.0, yaw.sin());
+        (heading * lift.cos() + Vec3::Y * lift.sin(), heading)
+    }
+
+    /// Barrels from `pivot`, with recoil and a muzzle blast when firing.
+    #[allow(clippy::too_many_arguments)]
+    fn barrels(&mut self, pivot: Vec3, bore: Vec3, heading: Vec3, n: usize, gap: f32, from: f32, len: f32, r: f32) {
+        let side = heading.cross(Vec3::Y).normalize_or_zero();
+        let gun = GUN.with(|c| c.get());
+        let kick = gun.map_or(0.0, |g| g.recoil);
+        let dark = self.c(rgb(46, 50, 58));
+        let tip = self.c(rgb(24, 26, 30));
+        for b in 0..n {
+            let off = side * ((b as f32 - (n as f32 - 1.0) / 2.0) * gap);
+            let a = pivot + off + heading * from - bore * (kick * 0.09);
+            let z = a + bore * len;
+            self.mb.cyl(a, z, r, r * 0.8, 8, dark, 0.0);
+            self.mb.cyl(z, z + bore * 0.045, r * 1.3, r * 1.3, 8, tip, 0.0);
+            if let Some(g) = gun {
+                if g.flash > 0.0 {
+                    let m = z + bore * 0.12;
+                    self.mb.blob(m, 0.09 * g.flash, Color::new(1.0, 0.95, 0.7, 1.0));
+                    for (x, y) in [(side, Vec3::Y), (side, bore)] {
+                        self.mb.puff(m + bore * 0.1, x, y, 0.42 * g.flash, Color::new(1.0, 0.6, 0.15, 0.85 * g.flash));
+                    }
+                }
+                if g.recoil > 0.04 {
+                    let m = z + bore * (0.2 + (1.0 - g.recoil) * 0.55) + Vec3::Y * ((1.0 - g.recoil) * 0.25);
+                    self.mb.puff(m, side, Vec3::Y, 0.14 + (1.0 - g.recoil) * 0.3, Color::new(0.72, 0.72, 0.74, 0.55 * g.recoil.sqrt()));
+                }
+            }
+        }
+    }
+
+    /// Gun turret: rotating gunhouse and `n` barrels resting along `dir` (+1 bow, -1 stern).
     fn turret(&mut self, u: f32, y: f32, v: f32, r: f32, dir: f32, n: usize, blen: f32, col: Color) {
         let dark = rgb(48, 52, 58);
         self.cyl_up(u, y, v, r, r, 0.06, 16, mix(col, BLACK, 0.2));
-        self.cyl_up(u, y + 0.06, v, r * 0.96, r * 0.8, 0.09, 16, col);
-        // sloped front plate
-        self.block(u + dir * r * 0.55, y + 0.12, v, r * 0.45, 0.04, r * 0.7, mix(col, WHITE, 0.08));
-        self.cyl_up(u - dir * r * 0.3, y + 0.15, v, r * 0.3, r * 0.22, 0.04, 10, dark);
-        for b in 0..n {
-            let off = (b as f32 - (n as f32 - 1.0) / 2.0) * (r * 0.55);
-            let y0 = y + 0.12;
-            self.cyl_to((u + dir * r * 0.6, y0, v + off), (u + dir * (r * 0.6 + blen), y0 + 0.012, v + off), 0.02, 0.016, 8, dark);
-            self.cyl_to((u + dir * (r * 0.6 + blen), y0 + 0.012, v + off), (u + dir * (r * 0.6 + blen + 0.035), y0 + 0.012, v + off), 0.026, 0.026, 8, mix(dark, BLACK, 0.4));
-        }
+        self.cyl_up(u, y + 0.06, v, r * 0.96, r * 0.8, 0.07, 16, col);
+        let pivot = self.p(u, y + 0.13, v);
+        let rest = self.xf.du() * dir;
+        let (bore, heading) = self.aim(pivot, rest);
+        let side = heading.cross(Vec3::Y).normalize_or_zero();
+        let g = self.xf.girth;
+        let house = self.c(mix(col, WHITE, 0.08));
+        oriented(self.mb, pivot + heading * (r * 0.12), heading * (r * 0.78), Vec3::Y * 0.055, side * (r * 0.72 * g), house);
+        let brow = self.c(mix(col, BLACK, 0.18));
+        oriented(self.mb, pivot - heading * (r * 0.42) + Vec3::Y * 0.065, heading * (r * 0.28), Vec3::Y * 0.016, side * (r * 0.34 * g), brow);
+        let hatch = self.c(dark);
+        let h = pivot - heading * (r * 0.05) + Vec3::Y * 0.05;
+        self.mb.cyl(h, h + Vec3::Y * 0.04, r * 0.2, r * 0.15, 10, hatch, 0.0);
+        self.barrels(pivot, bore, heading, n, r * 0.55 * g, r * 0.75, blen, 0.025);
     }
     fn mast(&mut self, u: f32, y: f32, v: f32, h: f32, radar: bool) {
         let dark = rgb(60, 64, 70);
@@ -1165,10 +1253,13 @@ impl<'a> Sx<'a> {
     fn aa(&mut self, u: f32, y: f32, v: f32, dir: f32) {
         let g = rgb(80, 86, 94);
         self.cyl_up(u, y, v, 0.04, 0.035, 0.05, 8, g);
-        self.block(u, y + 0.07, v, 0.03, 0.025, 0.03, g);
-        for s in [-1.0f32, 1.0] {
-            self.cyl_to((u, y + 0.08, v + s * 0.012), (u + dir * 0.13, y + 0.1, v + s * 0.012), 0.008, 0.007, 6, rgb(40, 44, 50));
-        }
+        let pivot = self.p(u, y + 0.08, v);
+        let rest = self.xf.du() * dir;
+        let (bore, heading) = self.aim(pivot, rest);
+        let side = heading.cross(Vec3::Y).normalize_or_zero();
+        let body = self.c(g);
+        oriented(self.mb, pivot, heading * 0.035, Vec3::Y * 0.03, side * 0.038, body);
+        self.barrels(pivot, bore, heading, 2, 0.03, 0.02, 0.13, 0.009);
     }
     fn boat(&mut self, u: f32, y: f32, v: f32) {
         let c = self.c(rgb(230, 130, 40));
@@ -1643,8 +1734,7 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
         s.block(len * 0.53, 0.88, 0.02, 0.03, 0.012, 0.012, dark);
         s.cyl_up(len * 0.43, 0.57, 0.0, 0.01, 0.01, 0.34, 6, dark);
         // deck gun
-        s.cyl_up(len * 0.74, 0.34, 0.0, 0.05, 0.045, 0.05, 10, grey);
-        s.cyl_to((len * 0.74, 0.4, 0.0), (len * 0.74 + 0.16, 0.41, 0.0), 0.014, 0.012, 8, dark);
+        s.turret(len * 0.74, 0.34, 0.0, 0.075, 1.0, 1, 0.19, grey);
         // hydroplanes, rudder, propeller guard
         for sg in [-1.0f32, 1.0] {
             s.block(len * 0.7, 0.07, sg * 0.3, 0.07, 0.006, 0.07, hull);
@@ -2014,18 +2104,66 @@ pub fn draw_missile(mb: &mut Mb, pos: Vec3, dir: Vec3, scale: f32, t: f32) {
 pub fn draw_missile_glow(mb: &mut Mb, cam: &Cam, pos: Vec3, dir: Vec3, past: &[Vec3], t: f32) {
     let (r, u) = cam.axes();
     let d = dir.normalize_or_zero();
-    let tail = pos - d * 1.1;
+    let tail = pos - d * 0.68;
     let flick = 0.85 + 0.15 * (t * 47.0).sin();
-    mb.puff(tail, r, u, 1.05 * flick, Color::new(1.0, 0.55, 0.12, 0.5));
-    mb.puff(tail - d * 0.12, r, u, 0.42 * flick, Color::new(1.0, 0.9, 0.55, 0.95));
-    mb.puff(tail - d * 0.05, r, u, 0.18, WHITE);
-    mb.puff(pos, r, u, 0.75, Color::new(0.85, 0.93, 1.0, 0.22));
+    mb.puff(tail, r, u, 0.62 * flick, Color::new(1.0, 0.55, 0.12, 0.5));
+    mb.puff(tail - d * 0.07, r, u, 0.26 * flick, Color::new(1.0, 0.9, 0.55, 0.95));
+    mb.puff(tail - d * 0.03, r, u, 0.11, Color::new(1.0, 1.0, 1.0, 0.95));
+    mb.puff(pos, r, u, 0.45, Color::new(0.85, 0.93, 1.0, 0.2));
     for (i, w) in past.windows(2).enumerate() {
         let f0 = 1.0 - i as f32 / past.len() as f32;
         let f1 = 1.0 - (i + 1) as f32 / past.len() as f32;
         let side = (w[1] - w[0]).cross(r.cross(u)).normalize_or_zero();
-        let c = |f: f32| Color::new(1.0, 0.5 + 0.4 * f, 0.12 + 0.3 * f * f, 0.85 * f);
-        mb.quad_c([w[0] - side * (0.13 * f0), w[0] + side * (0.13 * f0), w[1] + side * (0.13 * f1), w[1] - side * (0.13 * f1)], [c(f0), c(f0), c(f1), c(f1)]);
+        let c = |f: f32| Color::new(1.0, 0.5 + 0.4 * f, 0.12 + 0.3 * f * f, 0.8 * f);
+        mb.quad_c([w[0] - side * (0.08 * f0), w[0] + side * (0.08 * f0), w[1] + side * (0.08 * f1), w[1] - side * (0.08 * f1)], [c(f0), c(f0), c(f1), c(f1)]);
+    }
+}
+
+// ------------------------------------------------------------------ sinking
+
+/// How a ship of `len` squares whose first square starts at `corner` lies once it is `p` (0..1)
+/// of the way down: heeling, down by the bow and settling by `drop`.
+pub fn sink_warp(corner: Vec3, len: u8, vertical: bool, p: f32, drop: f32, seed: f32) -> Mat4 {
+    let half = len as f32 * 0.5;
+    let centre = corner + if vertical { vec3(0.5, 0.2, half) } else { vec3(half, 0.2, 0.5) };
+    let (along, across) = if vertical { (Vec3::Z, Vec3::X) } else { (Vec3::X, Vec3::Z) };
+    let ease = p * p * (3.0 - 2.0 * p);
+    let shudder = (p * 38.0 + seed).sin() * 0.05 * (1.0 - p) * (p * 6.0).min(1.0);
+    let lean = if (seed as i32) % 2 == 0 { 1.0 } else { -1.0 };
+    let roll = Quat::from_axis_angle(along, lean * ease * 0.52 + shudder);
+    // longer hulls pitch through a smaller angle so neither end leaves its squares
+    let pitch = Quat::from_axis_angle(across, (ease * 0.62 / len.max(2) as f32) * if vertical { 1.0 } else { -1.0 });
+    Mat4::from_translation(centre - Vec3::Y * (drop * ease)) * Mat4::from_quat(pitch * roll) * Mat4::from_translation(-centre)
+}
+
+/// Boiling water, bubbles and foam over a ship that is going down. `n` points out of the water.
+pub fn draw_sinking(mb: &mut Mb, cam: &Cam, cells: &[Vec3], n: Vec3, age: f32) {
+    if !(0.0..8.0).contains(&age) {
+        return;
+    }
+    let (r, u) = cam.axes();
+    let (a, b) = basis(n);
+    let strength = (age * 1.4).min(1.0) * (1.0 - ((age - 4.0) / 4.0).clamp(0.0, 1.0));
+    for (i, c) in cells.iter().enumerate() {
+        let base = *c + n * 0.18;
+        mb.puff(base, a, b, 0.75 + 0.1 * (age * 5.0 + i as f32).sin(), Color::new(0.85, 0.95, 1.0, 0.42 * strength));
+        for k in 0..9 {
+            let f = k as f32 + i as f32 * 11.0;
+            let ph = (age * (1.1 + (f * 0.37).fract()) + f * 0.618).fract();
+            let off = a * ((f * 2.4).sin() * 0.48) + b * ((f * 3.9).cos() * 0.48);
+            let p = base + off + n * (ph * (1.0 - ph) * 0.9);
+            mb.puff(p, r, u, 0.05 + 0.13 * (1.0 - ph), Color::new(0.93, 0.98, 1.0, 0.9 * strength * (1.0 - ph)));
+        }
+        // rings spreading away
+        let ph = (age * 0.7 + i as f32 * 0.23).fract();
+        let rad = 0.35 + ph * 0.9;
+        let col = Color::new(0.9, 0.97, 1.0, 0.5 * strength * (1.0 - ph));
+        let clear = Color::new(0.9, 0.97, 1.0, 0.0);
+        for s in 0..20 {
+            let (t0, t1) = (s as f32 / 20.0 * TAU, (s + 1) as f32 / 20.0 * TAU);
+            let q = |t: f32, rr: f32| base + (a * t.cos() + b * t.sin()) * rr;
+            mb.quad_c([q(t0, rad - 0.14), q(t1, rad - 0.14), q(t1, rad), q(t0, rad)], [clear, clear, col, col]);
+        }
     }
 }
 
@@ -2189,9 +2327,9 @@ impl Fx3 {
     /// Exhaust glow and a lingering smoke trail behind a missile.
     pub fn trail(&mut self, pos: Vec3, dir: Vec3) {
         let d = dir.normalize_or_zero();
-        let tail = pos - d * 0.6;
-        self.add(P3 { kind: Pk::Smoke, pos: tail + rv(0.04), vel: rv(0.12) + vec3(0.0, 0.1, 0.0), age: 0.0, life: gen_range(1.7, 2.6), s0: 0.1, s1: 0.5, c0: Color::new(0.94, 0.94, 0.96, 0.72), c1: Color::new(0.5, 0.5, 0.55, 0.0), grav: -0.05, drag: 0.8, floor: false });
-        self.add(P3 { kind: Pk::Fire, pos: tail - d * 0.1 + rv(0.03), vel: -d * 0.6 + rv(0.2), age: 0.0, life: gen_range(0.18, 0.32), s0: 0.19, s1: 0.04, c0: Color::new(1.0, 0.88, 0.45, 1.0), c1: Color::new(1.0, 0.3, 0.05, 0.0), grav: 0.0, drag: 2.0, floor: false });
+        let tail = pos - d * 0.4;
+        self.add(P3 { kind: Pk::Smoke, pos: tail + rv(0.04), vel: rv(0.12) + vec3(0.0, 0.1, 0.0), age: 0.0, life: gen_range(1.7, 2.6), s0: 0.06, s1: 0.32, c0: Color::new(0.94, 0.94, 0.96, 0.66), c1: Color::new(0.5, 0.5, 0.55, 0.0), grav: -0.05, drag: 0.8, floor: false });
+        self.add(P3 { kind: Pk::Fire, pos: tail - d * 0.1 + rv(0.03), vel: -d * 0.6 + rv(0.2), age: 0.0, life: gen_range(0.18, 0.32), s0: 0.11, s1: 0.025, c0: Color::new(1.0, 0.88, 0.45, 1.0), c1: Color::new(1.0, 0.3, 0.05, 0.0), grav: 0.0, drag: 2.0, floor: false });
         if gen_range(0.0, 1.0) < 0.5 {
             self.add(P3 { kind: Pk::Spark, pos: tail, vel: -d * gen_range(1.0, 2.5) + rv(0.6), age: 0.0, life: gen_range(0.3, 0.6), s0: 0.025, s1: 0.008, c0: Color::new(1.0, 0.9, 0.5, 1.0), c1: Color::new(1.0, 0.4, 0.1, 0.0), grav: 2.0, drag: 0.5, floor: false });
         }
