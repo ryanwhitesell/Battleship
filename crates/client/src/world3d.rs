@@ -49,6 +49,27 @@ pub const TILE_Y: f32 = 0.15;
 
 // ------------------------------------------------------------------ layout
 
+static BOARD_SQUARES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(10);
+
+/// Squares along each side of the current match's boards.
+pub fn board() -> i32 {
+    BOARD_SQUARES.load(Ordering::Relaxed)
+}
+
+pub fn set_board(n: i32) {
+    BOARD_SQUARES.store(n.clamp(8, 16), Ordering::Relaxed);
+}
+
+/// World units per square: every board covers the same ten units, whatever its square count.
+pub fn square() -> f32 {
+    10.0 / board() as f32
+}
+
+/// Uniform scaling about `o`, used to fit models built for unit squares onto the current board.
+pub fn scaled(o: Vec3) -> Mat4 {
+    Mat4::from_translation(o) * Mat4::from_scale(Vec3::splat(square())) * Mat4::from_translation(-o)
+}
+
 /// World position (x, z) of the corner of cell (0,0) of a board. Boards are 10x10 units.
 /// (Sea style only; the console style uses `frame`.)
 pub fn board_origin(portrait: bool, side: Side) -> Vec2 {
@@ -93,7 +114,7 @@ impl Frame {
     }
     pub fn local(&self, p: Vec3) -> Vec2 {
         let d = p - self.o;
-        vec2(d.dot(self.u), d.dot(self.v))
+        vec2(d.dot(self.u) / self.u.length_squared(), d.dot(self.v) / self.v.length_squared())
     }
 }
 
@@ -347,7 +368,8 @@ impl Cam {
     }
 
     pub fn frame(&self, side: Side) -> Frame {
-        frame(self.console, self.portrait, side)
+        let f = frame(self.console, self.portrait, side);
+        Frame { u: f.u * square(), v: f.v * square(), ..f }
     }
 
     pub fn origin(&self, side: Side) -> Vec2 {
@@ -362,7 +384,8 @@ impl Cam {
         let fr = self.frame(side);
         let p = self.plane_hit(s, fr.o, fr.n)?;
         let l = fr.local(p);
-        if (0.0..10.0).contains(&l.x) && (0.0..10.0).contains(&l.y) {
+        let n = board() as f32;
+        if (0.0..n).contains(&l.x) && (0.0..n).contains(&l.y) {
             Some(Coord::new(l.x as i8, l.y as i8))
         } else {
             None
@@ -860,7 +883,7 @@ pub fn ride(origin: Vec2, at: Coord, len: u8, vertical: bool, t: f32, focus: Vec
     let mut h = 0.0;
     for i in 0..len {
         let (dx, dz) = if vertical { (0.5, i as f32 + 0.5) } else { (i as f32 + 0.5, 0.5) };
-        h += sea_h(origin.x + at.x as f32 + dx, origin.y + at.y as f32 + dz, t, focus);
+        h += sea_h(origin.x + (at.x as f32 + dx) * square(), origin.y + (at.y as f32 + dz) * square(), t, focus);
     }
     vec3(0.0, (h / len.max(1) as f32) * 0.85 + 0.04, 0.0)
 }
@@ -907,6 +930,7 @@ pub fn draw_environment(mb: &mut Mb, sh: &Shaders, cam: &Cam, e: &Env, t: f32, b
         sea: true,
         grid,
         boards: projected,
+        squares: board() as f32,
         time: t,
     };
     let (n, size) = (26usize, 150.0f32);
@@ -918,36 +942,6 @@ pub fn draw_environment(mb: &mut Mb, sh: &Shaders, cam: &Cam, e: &Env, t: f32, b
     let fx0 = (focus.x / fine).round() * fine - fine * m as f32 * 0.5;
     let fz0 = (focus.z / fine).round() * fine - fine * m as f32 * 0.5;
     sh.water_grid(&water, fx0, fz0, fine, m, &|x, z| sea_h(x, z, t, focus));
-    // islands with palms and a lighthouse
-    let rock = mix(e.sea_deep, Color::new(0.55, 0.5, 0.42, 1.0), 0.55);
-    let grass = if e.night { Color::new(0.1, 0.22, 0.2, 1.0) } else { Color::new(0.2, 0.55, 0.3, 1.0) };
-    for (i, (ix, iz, s)) in [(-27.0f32, -17.0f32, 0.8f32), (27.0, -15.0, 1.0), (-34.0, 14.0, 0.8), (33.0, 24.0, 0.9)].iter().enumerate() {
-        let p = vec3(focus.x + ix, -0.3, focus.z + iz);
-        mb.prism(p, 7.0 * s, 4.0 * s, 3.0 * s, 14, rock, 0.0);
-        mb.prism(p + vec3(0.0, 1.5 * s, 0.0), 6.0 * s, 3.4 * s, 1.6 * s, 14, mix(rock, grass, 0.4), 0.0);
-        mb.prism(p + vec3(0.0, 3.0 * s, 0.0), 4.0 * s, 1.5 * s, 2.0 * s, 14, grass, 0.0);
-        for k in 0..4 {
-            let a = k as f32 * 1.7 + i as f32;
-            let base = p + vec3(a.cos() * 2.2 * s, 4.6 * s, a.sin() * 2.2 * s);
-            let top = base + vec3(0.2, 2.2, 0.0);
-            mb.cyl(base, top, 0.14, 0.09, 6, rgb(110, 80, 50), 0.0);
-            for f in 0..5 {
-                let fa = f as f32 / 5.0 * TAU + a;
-                mb.cyl(top, top + vec3(fa.cos() * 1.2, -0.5, fa.sin() * 1.2), 0.08, 0.01, 4, rgb(40, 130, 60), 0.0);
-            }
-        }
-        if i == 1 {
-            let lp = p + vec3(0.0, 5.0 * s, 0.0);
-            for k in 0..5 {
-                let c = if k % 2 == 0 { Color::new(0.95, 0.95, 0.95, 1.0) } else { Color::new(0.85, 0.2, 0.2, 1.0) };
-                mb.prism(lp + vec3(0.0, k as f32 * 1.1, 0.0), 0.9 - k as f32 * 0.07, 0.83 - k as f32 * 0.07, 1.1, 12, c, 0.0);
-            }
-            mb.prism(lp + vec3(0.0, 5.5, 0.0), 1.0, 1.0, 0.12, 12, rgb(40, 40, 46), 0.0);
-            let lamp = if e.night { 0.9 + 0.4 * (t * 2.0).sin().max(0.0) } else { 0.3 };
-            mb.prism(lp + vec3(0.0, 5.62, 0.0), 0.55, 0.55, 0.7, 12, Color::new(1.0, 0.92, 0.5, 1.0), lamp);
-            mb.prism(lp + vec3(0.0, 6.32, 0.0), 0.7, 0.0, 0.5, 12, rgb(40, 40, 46), 0.0);
-        }
-    }
     if !e.night {
         let cc = mix(Color::new(1.0, 1.0, 1.0, 1.0), e.horizon, 0.3);
         for k in 0..6 {
@@ -990,8 +984,8 @@ pub fn draw_board(mb: &mut Mb, cam: &Cam, side: Side, e: &Env) {
     mb.cuboid(vec3(x0 - th * 0.12, cy + hh + 0.01, z0 + 5.0), vec3(0.03, 0.012, 5.0), trim);
     mb.cuboid(vec3(x0 + 10.0 + th * 0.12, cy + hh + 0.01, z0 + 5.0), vec3(0.03, 0.012, 5.0), trim);
     // coordinate ticks on the top rail
-    for i in 0..10 {
-        let s = i as f32 + 0.5;
+    for i in 0..board() {
+        let s = (i as f32 + 0.5) * square();
         mb.cuboid(vec3(x0 + s, cy + hh + 0.012, z0 - th * 0.5), vec3(0.018, 0.012, 0.12), rgb(240, 240, 240));
         mb.cuboid(vec3(x0 - th * 0.5, cy + hh + 0.012, z0 + s), vec3(0.12, 0.012, 0.018), rgb(240, 240, 240));
     }
@@ -1423,7 +1417,7 @@ impl<'a> Sx<'a> {
         // bridge: rangefinder, wings, searchlights, buoys, a second radar and rigging with signal flags
         let (bu, by, mh) = match kind {
             ShipKind::Carrier => (len * 0.62, deck_y + 0.71, 0.42),
-            ShipKind::Battleship => (len * 0.43, deck_y + 0.54, 0.5),
+            ShipKind::Battleship | ShipKind::Dreadnought => (len * 0.43, deck_y + 0.54, 0.5),
             ShipKind::Cruiser => (len * 0.5, deck_y + 0.35, 0.4),
             _ => (len * 0.5, deck_y + 0.2, 0.34),
         };
@@ -1520,7 +1514,7 @@ impl<'a> Sx<'a> {
                     }
                 }
             }
-            ShipKind::Battleship | ShipKind::Cruiser => {
+            ShipKind::Battleship | ShipKind::Dreadnought | ShipKind::Cruiser => {
                 // secondary mounts along the beam and boat davits
                 for k in 0..4 {
                     let u = len * 0.34 + k as f32 * len * 0.075;
@@ -1620,6 +1614,8 @@ fn look(kind: ShipKind) -> (Color, Color, Color) {
         ShipKind::Cruiser => (rgb(120, 132, 146), rgb(160, 140, 110), rgb(70, 120, 190)),
         ShipKind::Submarine => (rgb(38, 46, 58), rgb(50, 60, 74), rgb(220, 170, 60)),
         ShipKind::Destroyer => (rgb(136, 148, 162), rgb(170, 150, 118), rgb(60, 160, 100)),
+        ShipKind::Dreadnought => (rgb(88, 94, 108), rgb(138, 112, 84), rgb(210, 160, 50)),
+        ShipKind::Patrol => (rgb(148, 158, 170), rgb(150, 140, 120), rgb(230, 120, 40)),
     }
 }
 
@@ -1874,7 +1870,7 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
                     s.aa(0.5 + k as f32 * (len * 0.2), dk_y + 0.03, -0.5, if k % 2 == 0 { 1.0 } else { -1.0 });
                 }
             }
-            ShipKind::Battleship => {
+            ShipKind::Battleship | ShipKind::Dreadnought => {
                 for (u, dir) in [(len * 0.8, 1.0f32), (len * 0.64, 1.0), (len * 0.18, -1.0)] {
                     s.turret(u, deck_y, 0.0, 0.2, dir, 3, 0.5, grey);
                 }
@@ -1923,7 +1919,7 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
                 s.boat(len * 0.5, deck_y + 0.02, 0.24);
                 s.boat(len * 0.5, deck_y + 0.02, -0.24);
             }
-            ShipKind::Destroyer => {
+            ShipKind::Destroyer | ShipKind::Patrol => {
                 s.turret(len * 0.8, deck_y, 0.0, 0.12, 1.0, 1, 0.28, grey);
                 s.turret(len * 0.2, deck_y, 0.0, 0.11, -1.0, 1, 0.24, grey);
                 s.block_win(len * 0.5, deck_y + 0.09, 0.0, 0.17, 0.09, 0.13, grey);

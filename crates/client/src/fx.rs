@@ -69,13 +69,14 @@ uniform vec3 FogCol;
 uniform vec3 Focus;
 uniform float Sea;
 uniform float Grid;
+uniform float Squares;
 uniform vec3 GridCol;
 uniform vec2 BoardA;
 uniform vec2 BoardB;
 
 // light from an overhead projector: a crisp core and a soft bleed along every cell line
 float projected(vec2 l) {
-    float inside = step(-0.03, l.x) * step(l.x, 10.03) * step(-0.03, l.y) * step(l.y, 10.03);
+    float inside = step(-0.03, l.x) * step(l.x, Squares + 0.03) * step(-0.03, l.y) * step(l.y, Squares + 0.03);
     vec2 q = abs(fract(l + 0.5) - 0.5);
     float d = min(q.x, q.y);
     float core = 1.0 - smoothstep(0.008, 0.03, d);
@@ -177,7 +178,7 @@ void main() {
 
     if (Sea < 0.5) {
         // foam lapping against the tray walls, and the walls shading the water
-        float e = min(min(uv.x, 10.0 - uv.x), min(uv.y, 10.0 - uv.y));
+        float e = min(min(uv.x, Squares - uv.x), min(uv.y, Squares - uv.y));
         col *= mix(0.5, 1.0, smoothstep(0.0, 0.7, e));
         float lap = 1.0 - smoothstep(0.02, 0.16 + 0.1 * sin(Time * 1.6 + uv.x * 2.1 + uv.y * 2.7), e);
         foam = max(foam, lap * smoothstep(0.38, 0.66, fbm(uv * 7.0 + vec2(Time * 0.35, -Time * 0.2))));
@@ -210,7 +211,8 @@ void main() {
     }
     // the targeting grid, projected: it rides the swell, bends with every ripple and flickers faintly
     vec2 skew = g * 0.034;
-    float lit = Sea < 0.5 ? projected(uv + skew) : max(projected(uv - BoardA + skew), projected(uv - BoardB + skew));
+    float cells = Squares / 10.0;
+    float lit = Sea < 0.5 ? projected(uv + skew) : max(projected((uv - BoardA) * cells + skew), projected((uv - BoardB) * cells + skew));
     float scan = 0.9 + 0.1 * sin((uv.x + uv.y) * 5.0 - Time * 2.2);
     float catch_light = 0.72 + 0.5 * h + foam * 0.5;
     col += GridCol * lit * scan * catch_light * Grid;
@@ -335,7 +337,7 @@ impl Shaders {
             ShaderSource::Glsl { vertex: VERTEX, fragment: &water_src },
             MaterialParams {
                 pipeline_params: pipeline(None, true),
-                uniforms: vec![f1("Time"), f1("Sea"), f1("Grid"), v3("GridCol"), UniformDesc::new("BoardA", UniformType::Float2), UniformDesc::new("BoardB", UniformType::Float2), v3("AxU"), v3("AxV"), v3("AxN"), v3("CamPos"), v3("LightDir"), v3("Deep"), v3("Shallow"), v3("SkyLo"), v3("SkyHi"), v3("SunCol"), v3("FogCol"), v3("Focus")],
+                uniforms: vec![f1("Time"), f1("Sea"), f1("Grid"), f1("Squares"), v3("GridCol"), UniformDesc::new("BoardA", UniformType::Float2), UniformDesc::new("BoardB", UniformType::Float2), v3("AxU"), v3("AxV"), v3("AxN"), v3("CamPos"), v3("LightDir"), v3("Deep"), v3("Shallow"), v3("SkyLo"), v3("SkyHi"), v3("SunCol"), v3("FogCol"), v3("Focus")],
                 textures: vec![],
             },
         )
@@ -390,6 +392,8 @@ pub struct Water {
     pub grid: bool,
     /// Open sea only: where the projected grids start.
     pub boards: [Vec2; 2],
+    /// Squares along each side of a board.
+    pub squares: f32,
     pub time: f32,
 }
 
@@ -408,6 +412,7 @@ impl Shaders {
         m.set_uniform("Sea", if w.sea { 1.0f32 } else { 0.0 });
         m.set_uniform("Grid", if w.grid { 0.58f32 } else if w.sea { 0.0 } else { 0.28 });
         m.set_uniform("GridCol", c3(crate::scheme::light()));
+        m.set_uniform("Squares", w.squares);
         m.set_uniform("BoardA", w.boards[0]);
         m.set_uniform("BoardB", w.boards[1]);
         m.set_uniform("AxU", w.u);
@@ -446,7 +451,7 @@ impl Shaders {
                 for (dx, dy) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
                     let (x, y) = ((ix + dx) as f32 * step, (iy + dy) as f32 * step);
                     let (p, swell) = point(x, y);
-                    vertices.push(vtx(p, vec2(x, y), Color::new(swell.clamp(0.0, 1.0), 0.0, 0.0, 1.0)));
+                    vertices.push(vtx(p, vec2(x, y) * (w.squares / 10.0), Color::new(swell.clamp(0.0, 1.0), 0.0, 0.0, 1.0)));
                 }
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
                 if indices.len() > 4200 {

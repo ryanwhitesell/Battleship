@@ -9,20 +9,19 @@ use crate::ui::*;
 use crate::console::{self, Assets};
 use crate::world3d::{self, Cam, Fx3, Mb, Side, View};
 use battleship_core::{
-    ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RuleSet, Rng,
-    ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon,
+    ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RoomInfo, RuleSet, Rng,
+    ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon, MAX_BOARD, MAX_SHIPS, MIN_BOARD, UNLIMITED,
 };
 use macroquad::prelude::*;
 use macroquad::rand::gen_range;
 use std::collections::HashMap;
-
-const LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scene {
     Splash,
     Menu,
     ModePick { host: bool },
+    Options { host: bool },
     Join,
     Backgrounds,
     Settings,
@@ -78,7 +77,20 @@ struct Match {
     won: Option<bool>,
     /// Queued shots (ship id, target), at most two.
     queue: Vec<(u8, Coord)>,
-    placing: [Option<(Coord, Orient)>; 5],
+    placing: Vec<Option<(Coord, Orient)>>,
+    /// Your fleet's make-up while deploying.
+    kinds: Vec<ShipKind>,
+    /// Still choosing ships in the fleet builder.
+    building: bool,
+    enemy_kinds: Vec<ShipKind>,
+    pings_left: u8,
+    ping_ready: u64,
+    /// The next tap on enemy water sends a sonar ping.
+    ping_armed: bool,
+    /// Last sonar result: contacts, centre, radius, when.
+    sonar: Option<(Vec<Coord>, Coord, i8, f64)>,
+    /// An enemy sweep over your water: centre, radius, when.
+    swept: Option<(Coord, i8, f64)>,
     held: Option<(u8, Orient)>,
     grab: i8,
     pickup: Option<(u8, Coord, Coord, Orient)>,
@@ -97,7 +109,18 @@ struct Match {
 
 impl Match {
     fn new(rules: RuleSet, code: String) -> Self {
+        let building = rules.budget > 0;
+        let kinds = if building { vec![] } else { rules.standard_fleet() };
         Self {
+            placing: vec![None; kinds.len()],
+            kinds,
+            building,
+            enemy_kinds: rules.standard_fleet(),
+            pings_left: rules.pings,
+            ping_ready: 0,
+            ping_armed: false,
+            sonar: None,
+            swept: None,
             rules,
             code,
             phase: Phase::Waiting,
@@ -118,7 +141,6 @@ impl Match {
             banner: None,
             won: None,
             queue: vec![],
-            placing: [None; 5],
             held: None,
             grab: 0,
             pickup: None,
@@ -192,7 +214,15 @@ pub struct App {
     m: Option<Match>,
     toast: Option<(String, f64)>,
     offset: i64,
-    join_code: String,
+    /// Open games last reported by the server, and when the list was last asked for.
+    rooms: Vec<RoomInfo>,
+    asked_rooms: f64,
+    connected_at: f64,
+    /// The host's custom settings.
+    custom: RuleSet,
+    rmb_down: Option<Vec2>,
+    /// A right click that wasn't a camera drag, this frame.
+    right_click: Option<Vec2>,
     conn_active: bool,
     connect_started: f64,
     deco: Vec<Deco>,
@@ -217,7 +247,6 @@ pub struct App {
     // user camera
     zoom: f32,
     pan: Vec2,
-    pan_mode: bool,
     last_pinch: Option<(f32, Vec2)>,
     prev_pos: Vec2,
     multi_touch: bool,
@@ -265,7 +294,12 @@ impl App {
             m: None,
             toast: None,
             offset: 0,
-            join_code: String::new(),
+            rooms: vec![],
+            asked_rooms: 0.0,
+            connected_at: 0.0,
+            custom: RuleSet::for_mode(Mode::Custom),
+            rmb_down: None,
+            right_click: None,
             conn_active: false,
             connect_started: 0.0,
             deco: vec![],
@@ -289,7 +323,6 @@ impl App {
             settings_open: false,
             zoom: 1.0,
             pan: Vec2::ZERO,
-            pan_mode: false,
             last_pinch: None,
             prev_pos: Vec2::ZERO,
             multi_touch: false,
@@ -332,6 +365,25 @@ impl App {
         for pk in net::poll() {
             self.on_packet(pk);
         }
+        // a right click is a press and release without dragging; dragging turns the camera
+        self.right_click = None;
+        let mouse = Vec2::from(mouse_position());
+        if is_mouse_button_pressed(MouseButton::Right) {
+            self.rmb_down = Some(mouse);
+        }
+        if is_mouse_button_released(MouseButton::Right) {
+            if let Some(from) = self.rmb_down.take() {
+                if from.distance(mouse) < 9.0 {
+                    self.right_click = Some(mouse);
+                }
+            }
+        }
+        // board art follows the match; repaint before anything is queued for drawing
+        world3d::set_board(self.m.as_ref().map_or(10, |m| m.rules.board as i32));
+        let enemy = self.m.as_ref().map_or_else(|| ShipKind::CLASSIC.to_vec(), |m| m.enemy_kinds.clone());
+        if let Some(a) = self.assets.as_mut() {
+            a.sync(&enemy);
+        }
         if self.conn_active && net::state() == NetState::Closed {
             self.conn_active = false;
             if matches!(self.scene, Scene::Connecting | Scene::Match) {
@@ -372,6 +424,7 @@ impl App {
             Scene::Splash => self.splash(&th),
             Scene::Menu => self.menu(&th),
             Scene::ModePick { host } => self.mode_pick(&th, host),
+            Scene::Options { host } => self.options(&th, host),
             Scene::Join => self.join(&th),
             Scene::Backgrounds => self.backgrounds(&th),
             Scene::Settings => self.settings_scene(&th),
@@ -461,7 +514,11 @@ impl App {
             }
             Some(2) => {
                 self.audio.play(Sfx::Tap);
-                self.join_code.clear();
+                self.rooms.clear();
+                self.asked_rooms = 0.0;
+                self.connected_at = self.time;
+                self.conn_active = false;
+                net::connect();
                 self.scene = Scene::Join;
             }
             Some(3) => {
@@ -483,7 +540,7 @@ impl App {
         let mut y = y0;
         let rows: [(&str, &str, bool, &str, &str); 9] = [
             ("Board", "Talking Battleship console, or open sea", self.console, "CONSOLE", "SEA"),
-            ("Sound", "Music and effects", self.audio.enabled, "ON", "OFF"),
+            ("Sound", "Sound effects", self.audio.enabled, "ON", "OFF"),
             ("Grid lines", "Targeting grid projected onto the water", self.grid, "ON", "OFF"),
             ("Missiles", "Realistic missiles with full explosions", self.realistic, "REAL", "COMIC"),
             ("Direct fire", "Select a ship, then tap the board to fire at once", self.direct, "ON", "OFF"),
@@ -605,42 +662,108 @@ impl App {
     fn mode_pick(&mut self, th: &Theme, host: bool) {
         let (w, h) = (screen_width(), screen_height());
         let k = ui_k();
-        text_c(if host { "Host a room" } else { "Play vs Computer" }, w / 2.0, h * 0.11, 40.0 * k, th.text);
-        text_c("Choose a ruleset", w / 2.0, h * 0.11 + 38.0 * k, 22.0 * k, th.dim);
+        text_c(if host { "Host a room" } else { "Play vs Computer" }, w / 2.0, h * 0.1, 40.0 * k, th.text);
+        text_c("Choose a ruleset", w / 2.0, h * 0.1 + 36.0 * k, 22.0 * k, th.dim);
         let portrait = h > w;
-        let m = 14.0 * k;
-        let (cw, ch) = if portrait { (w - 2.0 * m, (h * 0.5 - 2.0 * m) / 3.0) } else { ((w - 4.0 * m) / 3.0, h * 0.42) };
+        let m = 10.0 * k;
+        let count = Mode::ALL.len() as f32;
+        let (cw, ch) = if portrait { (w - 2.0 * m, (h * 0.64 - m * count) / count) } else { ((w - m * (count + 1.0)) / count, h * 0.46) };
         let y0 = h * 0.2;
         let mut chosen = None;
         for (i, mode) in Mode::ALL.iter().enumerate() {
-            let r = if portrait {
-                Rect::new(m, y0 + i as f32 * (ch + m), cw, ch)
-            } else {
-                Rect::new(m + i as f32 * (cw + m), y0, cw, ch)
-            };
+            let r = if portrait { Rect::new(m, y0 + i as f32 * (ch + m), cw, ch) } else { Rect::new(m + i as f32 * (cw + m), y0, cw, ch) };
             let hot = self.inp.down && r.contains(self.inp.press_pos) && r.contains(self.inp.pos);
-            let base = [rgb(36, 84, 130), rgb(60, 100, 70), rgb(150, 50, 40)][i];
-            fill_round(r.x, r.y + 4.0, r.w, r.h, 18.0, Color::new(0.0, 0.0, 0.0, 0.35));
-            fill_round(r.x, r.y, r.w, r.h, 18.0, if hot { lerp_c(base, BLACK, 0.3) } else { base });
-            fill_round(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h * 0.4, 15.0, Color::new(1.0, 1.0, 1.0, 0.07));
-            text_c(mode.name(), r.x + r.w / 2.0, r.y + r.h * 0.2, 36.0 * k, WHITE);
-            wrap_text(mode.blurb(), r.x + r.w * 0.08, r.y + r.h * 0.42, r.w * 0.84, 21.0 * k, alpha(WHITE, 0.9));
-            let tag = match mode {
-                Mode::Classic => "10x10 · 5 ships",
-                Mode::Tactics => "Move OR shoot each turn",
-                Mode::Chaos => "Real-time · cooldowns",
-            };
-            text_c(tag, r.x + r.w / 2.0, r.y + r.h * 0.88, 18.0 * k, alpha(WHITE, 0.75));
+            let base = [rgb(36, 84, 130), rgb(170, 110, 30), rgb(60, 100, 70), rgb(150, 50, 40), rgb(92, 62, 130)][i];
+            fill_round(r.x, r.y + 4.0, r.w, r.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.35));
+            fill_round(r.x, r.y, r.w, r.h, 16.0, if hot { lerp_c(base, BLACK, 0.3) } else { base });
+            let title = (r.w * 0.2).min(r.h * 0.3).min(30.0 * k);
+            text_c(mode.name(), r.x + r.w / 2.0, r.y + r.h * if portrait { 0.28 } else { 0.16 }, title, WHITE);
+            let small = if portrait { (r.h * 0.19).min(18.0 * k) } else { (r.w * 0.1).min(19.0 * k) };
+            wrap_text(mode.blurb(), r.x + r.w * 0.07, r.y + r.h * if portrait { 0.62 } else { 0.36 }, r.w * 0.86, small, alpha(WHITE, 0.92));
             if self.inp.tapped_in(r) {
                 chosen = Some(*mode);
             }
         }
-        if button(&self.inp, Rect::new(m, h - 70.0 * k, 130.0 * k, 52.0 * k), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+        if button(&self.inp, Rect::new(m, h - 64.0 * k, 130.0 * k, 50.0 * k), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
             self.scene = Scene::Menu;
         }
         if let Some(mode) = chosen {
             self.audio.play(Sfx::Tap);
-            self.begin(ClientMsg::CreateRoom { mode, vs_bot: !host });
+            if mode == Mode::Custom {
+                self.scene = Scene::Options { host };
+            } else {
+                self.begin(ClientMsg::CreateRoom { rules: RuleSet::for_mode(mode), vs_bot: !host });
+            }
+        }
+    }
+
+    /// The custom-game switches.
+    fn options(&mut self, th: &Theme, host: bool) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        text_c("Custom game", w / 2.0, h * 0.08, 36.0 * k, th.text);
+        let c = self.custom;
+        let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+        let pings = match c.pings {
+            0 => "OFF".to_string(),
+            UNLIMITED => "UNLIMITED".to_string(),
+            n => n.to_string(),
+        };
+        let rows: [(&str, String); 7] = [
+            ("Board size", format!("{0} x {0}", c.board)),
+            ("Turns", if c.realtime { "REAL TIME".into() } else { "TURN BASED".into() }),
+            ("Moving ships", on(c.moving)),
+            ("Special weapons", on(c.specials)),
+            ("Sonar pings", pings),
+            ("Fleet", if c.budget == 0 { "STANDARD".into() } else { format!("BUILD: {} PTS", c.budget) }),
+            ("Hit shoots again", if c.realtime { "-".into() } else { on(c.hit_again) }),
+        ];
+        let pw = (w * 0.94).min(640.0 * k);
+        let x = (w - pw) / 2.0;
+        let rh = ((h * 0.66) / 7.6).min(66.0 * k);
+        let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        let mut step: Option<(usize, i32)> = None;
+        for (i, (name, value)) in rows.iter().enumerate() {
+            let y = h * 0.14 + i as f32 * (rh + 6.0);
+            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.42));
+            text_l(name, x + 14.0, y + rh * 0.5, (rh * 0.4).min(22.0 * k), th.text);
+            let bs = rh - 10.0;
+            let minus = Rect::new(x + pw * 0.46, y + 5.0, bs, bs);
+            let plus = Rect::new(x + pw - bs - 8.0, y + 5.0, bs, bs);
+            let enabled = !(i == 6 && c.realtime);
+            if button(&self.inp, minus, "<", enabled, &style, bs * 0.55) {
+                step = Some((i, -1));
+            }
+            if button(&self.inp, plus, ">", enabled, &style, bs * 0.55) {
+                step = Some((i, 1));
+            }
+            text_c(value, (minus.x + minus.w + plus.x) / 2.0, y + rh * 0.5, (rh * 0.38).min(21.0 * k), rgb(255, 220, 130));
+        }
+        if let Some((i, d)) = step {
+            self.audio.play(Sfx::Tap);
+            let cycle = |list: &[u16], v: u16| -> u16 {
+                let at = list.iter().position(|x| *x == v).unwrap_or(0) as i32;
+                list[(at + d).rem_euclid(list.len() as i32) as usize]
+            };
+            let r = &mut self.custom;
+            match i {
+                0 => r.board = (r.board as i32 + d).clamp(MIN_BOARD as i32, MAX_BOARD as i32) as i8,
+                1 => r.realtime = !r.realtime,
+                2 => r.moving = !r.moving,
+                3 => r.specials = !r.specials,
+                4 => r.pings = cycle(&[0, 3, 6, 10, UNLIMITED as u16], r.pings as u16) as u8,
+                5 => r.budget = cycle(&[0, 20, 28, 40, 56, 75], r.budget),
+                _ => r.hit_again = !r.hit_again,
+            }
+        }
+        let bh = (h * 0.08).clamp(44.0, 60.0 * k);
+        if button(&self.inp, Rect::new(x, h - bh - 14.0, pw * 0.32, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.42) {
+            self.scene = Scene::ModePick { host };
+        }
+        if button(&self.inp, Rect::new(x + pw * 0.36, h - bh - 14.0, pw * 0.64, bh), if host { "Open room" } else { "Start battle" }, true, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
+            self.audio.play(Sfx::Tap);
+            let rules = self.custom.sanitized();
+            self.begin(ClientMsg::CreateRoom { rules, vs_bot: !host });
         }
     }
 
@@ -664,66 +787,67 @@ impl App {
         }
     }
 
+    /// The server browser: every room waiting for a second player.
     fn join(&mut self, th: &Theme) {
         let (w, h) = (screen_width(), screen_height());
         let k = ui_k();
-        text_c("Join a room", w / 2.0, h * 0.09, 40.0 * k, th.text);
-        text_c("Enter the 4-letter code", w / 2.0, h * 0.09 + 36.0 * k, 22.0 * k, th.dim);
-        let bs = (h * 0.1).clamp(54.0, 92.0 * k);
-        let total = bs * 4.0 + 12.0 * k * 3.0;
-        for i in 0..4 {
-            let r = Rect::new((w - total) / 2.0 + i as f32 * (bs + 12.0 * k), h * 0.2, bs, bs * 1.15);
-            fill_round(r.x, r.y, r.w, r.h, 12.0, Color::new(0.0, 0.0, 0.0, 0.5));
-            if let Some(ch) = self.join_code.chars().nth(i) {
-                text_c(&ch.to_string(), r.x + r.w / 2.0, r.y + r.h / 2.0, bs * 0.75, th.text);
-            } else if i == self.join_code.len() {
-                draw_rectangle(r.x + r.w * 0.2, r.y + r.h * 0.82, r.w * 0.6, 4.0, alpha(th.accent, 0.5 + 0.5 * (self.time as f32 * 5.0).sin()));
+        if net::state() == NetState::Closed && self.time - self.connected_at > 3.0 {
+            self.connected_at = self.time;
+            net::connect();
+        }
+        if net::state() == NetState::Open && self.time - self.asked_rooms > 2.0 {
+            self.asked_rooms = self.time;
+            net::send(&ClientMsg::ListRooms);
+        }
+        text_c("Open games", w / 2.0, h * 0.09, 38.0 * k, th.text);
+        let pw = (w * 0.95).min(760.0 * k);
+        let x = (w - pw) / 2.0;
+        let rh = (h * 0.1).clamp(52.0, 76.0 * k);
+        let bh = (h * 0.08).clamp(44.0, 60.0 * k);
+        let fit = (((h - h * 0.16 - bh - 24.0) / (rh + 8.0)) as usize).max(1);
+        let mut join = None;
+        if self.rooms.is_empty() {
+            let msg = if net::state() == NetState::Open { "No games waiting. Host one, or hang on..." } else { "Connecting to the server..." };
+            text_c(msg, w / 2.0, h * 0.42, 22.0 * k, th.dim);
+        }
+        for (i, room) in self.rooms.iter().take(fit).enumerate() {
+            let y = h * 0.16 + i as f32 * (rh + 8.0);
+            fill_round(x, y, pw, rh, 12.0, Color::new(0.0, 0.0, 0.0, 0.5));
+            let r = room.rules;
+            text_l(&format!("{}  {}", r.mode.name(), room.code), x + 14.0, y + rh * 0.32, (rh * 0.34).min(24.0 * k), WHITE);
+            let mut tags = vec![format!("{0}x{0}", r.board), if r.realtime { "real time".into() } else { "turns".into() }];
+            if r.moving {
+                tags.push("moving".into());
+            }
+            if r.specials {
+                tags.push("specials".into());
+            }
+            if r.pings > 0 {
+                tags.push("sonar".into());
+            }
+            if r.budget > 0 {
+                tags.push(format!("{} pts", r.budget));
+            }
+            text_l(&tags.join(" · "), x + 14.0, y + rh * 0.72, (rh * 0.23).min(16.0 * k), th.dim);
+            let b = Rect::new(x + pw - pw * 0.22 - 8.0, y + 8.0, pw * 0.22, rh - 16.0);
+            if button(&self.inp, b, "Join", true, &Btn { fill: rgb(30, 130, 80), text: WHITE }, b.h * 0.5) {
+                join = Some(room.code.clone());
             }
         }
-        // keypad
-        let cols = 6;
-        let kw = ((w - 40.0 * k) / cols as f32).min(88.0 * k);
-        let kh = kw * 0.86;
-        let kx = (w - kw * cols as f32) / 2.0;
-        let ky = h * 0.2 + bs * 1.15 + 28.0 * k;
-        let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
-        let mut typed = None;
-        for (i, ch) in LETTERS.chars().enumerate() {
-            let r = Rect::new(kx + (i % cols) as f32 * kw + 3.0, ky + (i / cols) as f32 * kh + 3.0, kw - 6.0, kh - 6.0);
-            if button(&self.inp, r, &ch.to_string(), true, &style, kh * 0.5) {
-                typed = Some(ch);
-            }
-        }
-        let ry = ky + 4.0 * kh + 14.0 * k;
-        let bw = (w * 0.28).min(190.0 * k);
-        let bh = 56.0 * k;
-        let gap = 14.0 * k;
-        let x0 = (w - (bw * 3.0 + gap * 2.0)) / 2.0;
-        if button(&self.inp, Rect::new(x0, ry, bw, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
+        if button(&self.inp, Rect::new(x, h - bh - 14.0, pw * 0.32, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.42) {
+            net::close();
             self.scene = Scene::Menu;
         }
-        if button(&self.inp, Rect::new(x0 + bw + gap, ry, bw, bh), "Delete", !self.join_code.is_empty(), &Btn { fill: rgb(140, 80, 40), text: WHITE }, 24.0 * k) {
-            self.join_code.pop();
+        if button(&self.inp, Rect::new(x + pw * 0.36, h - bh - 14.0, pw * 0.64, bh), "Host a room", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.42) {
+            net::close();
+            self.scene = Scene::ModePick { host: true };
         }
-        if button(&self.inp, Rect::new(x0 + 2.0 * (bw + gap), ry, bw, bh), "Join", self.join_code.len() == 4, &Btn { fill: rgb(30, 130, 80), text: WHITE }, 26.0 * k) {
-            let code = self.join_code.clone();
-            self.begin(ClientMsg::JoinRoom { code });
-        }
-        if let Some(ch) = typed {
-            if self.join_code.len() < 4 {
-                self.join_code.push(ch);
-                self.audio.play(Sfx::Tap);
-            }
-        }
-        // physical keyboard too
-        while let Some(c) = get_char_pressed() {
-            let c = c.to_ascii_uppercase();
-            if LETTERS.contains(c) && self.join_code.len() < 4 {
-                self.join_code.push(c);
-            }
-        }
-        if is_key_pressed(KeyCode::Backspace) {
-            self.join_code.pop();
+        if let Some(code) = join {
+            self.audio.play(Sfx::Tap);
+            net::send(&ClientMsg::JoinRoom { code });
+            self.conn_active = true;
+            self.connect_started = self.time;
+            self.scene = Scene::Connecting;
         }
     }
 
@@ -781,7 +905,30 @@ impl App {
         self.offset = pk.now as i64 - (self.time * 1000.0) as i64;
         let now = self.time;
         match pk.msg {
+            ServerMsg::Rooms(list) => self.rooms = list,
+            ServerMsg::EnemyFleet(kinds) => {
+                if let Some(m) = self.m.as_mut() {
+                    m.enemy_kinds = kinds;
+                }
+            }
+            ServerMsg::Ping { by_you, center, radius, contacts, left, ready_at } => {
+                if let Some(m) = self.m.as_mut() {
+                    if by_you {
+                        let n = contacts.len();
+                        m.sonar = Some((contacts, center, radius, now));
+                        m.pings_left = left;
+                        m.ping_ready = ready_at;
+                        let text = if n == 0 { "Sonar: nothing there".to_string() } else { format!("Sonar: {n} contacts!") };
+                        m.banner = Some((text, now, rgb(120, 255, 220)));
+                    } else {
+                        m.swept = Some((center, radius, now));
+                        m.banner = Some(("Enemy sonar sweep!".into(), now, rgb(255, 220, 120)));
+                    }
+                }
+                self.audio.play(Sfx::Ready);
+            }
             ServerMsg::RoomJoined { code, rules, .. } => {
+                world3d::set_board(rules.board as i32);
                 self.m = Some(Match::new(rules, code));
                 self.scene = Scene::Match;
             }
@@ -828,6 +975,9 @@ impl App {
                 if let Some(m) = self.m.as_mut() {
                     m.my_turn = yours;
                     m.busy = false;
+                    if yours && !m.rules.realtime {
+                        m.ping_ready = 0;
+                    }
                     if yours {
                         m.banner = Some(("YOUR TURN".into(), now, rgb(120, 255, 160)));
                         self.audio.play(Sfx::Ready);
@@ -854,7 +1004,7 @@ impl App {
                         // in turn-based play the whole fleet trains on the target; in real time
                         // only the ship that fired does
                         if let (Some(s), Some(t)) = (ship, targets.first()) {
-                            if m.rules.mode.is_realtime() {
+                            if m.rules.realtime {
                                 m.gun_orders.insert(s, (*t, now));
                             } else {
                                 for v in m.fleet.iter().filter(|v| !v.is_sunk()) {
@@ -862,7 +1012,7 @@ impl App {
                                 }
                             }
                         }
-                        m.busy = !m.rules.mode.is_realtime();
+                        m.busy = !m.rules.realtime;
                     }
                 }
                 self.audio.play(if by_you { Sfx::Launch } else { Sfx::Whistle });
@@ -1041,7 +1191,7 @@ impl App {
         let enemy_hits = m.enemy_marks.values().filter(|k| k.hit).count();
         let own_damage: u32 = m.fleet.iter().map(|v| v.damage.count_ones()).sum();
         let shots = m.enemy_marks.len();
-        let ready = if m.rules.mode.is_realtime() {
+        let ready = if m.rules.realtime {
             let now = self.srv_now();
             m.sel.and_then(|i| m.fleet.get(i as usize)).map_or(0.0, |v| {
                 let wait = v.fire_ready.saturating_sub(now) as f32;
@@ -1053,8 +1203,8 @@ impl App {
             0.12
         };
         let target = [
-            1.0 - enemy_hits as f32 / 17.0,
-            1.0 - own_damage as f32 / 17.0,
+            1.0 - enemy_hits as f32 / m.enemy_kinds.iter().map(|k| k.len() as f32).sum::<f32>().max(1.0),
+            1.0 - own_damage as f32 / m.kinds.iter().map(|k| k.len() as f32).sum::<f32>().max(1.0),
             if shots == 0 { 0.0 } else { enemy_hits as f32 / shots as f32 },
             ready,
         ];
@@ -1070,6 +1220,7 @@ impl App {
         console::Telemetry {
             shots: m.enemy_marks.iter().map(|(c, k)| (*c, k.hit)).collect(),
             aim: m.reticle,
+            fleet: m.kinds.clone(),
             incoming: m.projs.iter().filter(|p| !p.by_you).map(|p| ((self.time - p.born) as f32 - p.delay) / p.dur.max(0.1)).find(|u| (0.0..1.0).contains(u)),
             gauges: self.gauges,
         }
@@ -1157,12 +1308,11 @@ impl App {
         // right-drag orbits the camera, middle-drag pans
         let rmb = is_mouse_button_down(MouseButton::Right);
         let mmb = is_mouse_button_down(MouseButton::Middle);
-        let hand = self.pan_mode && inp.down && !inp.pressed && area.contains(inp.press_pos);
         if rmb && !self.multi_touch {
             self.yaw -= d.x * 0.006;
             self.pitch_off = (self.pitch_off + d.y * 0.005).clamp(-0.9, 0.7);
         }
-        if (mmb || hand) && !self.multi_touch {
+        if mmb && !self.multi_touch {
             pan += screen_pan(d.x, d.y);
         }
         // WASD slides the view across the board
@@ -1191,20 +1341,17 @@ impl App {
     fn view_controls(&mut self, x_right: f32, y: f32, bs: f32) {
         let inp = self.inp;
         let gap = 6.0;
-        let widths = [bs, bs, bs * 1.7, bs * 1.7];
-        let total: f32 = widths.iter().sum::<f32>() + gap * 3.0;
+        let widths = [bs, bs, bs * 1.7];
+        let total: f32 = widths.iter().sum::<f32>() + gap * 2.0;
         let mut x = x_right - total;
         self.ctrl_rect = Rect::new(x - 4.0, y - 4.0, total + 8.0, bs + 8.0);
         for (i, wd) in widths.iter().enumerate() {
             let r = Rect::new(x, y, *wd, bs);
-            let on = i == 2 && self.pan_mode;
-            let fill = if on { rgb(30, 140, 80) } else { rgb(40, 100, 150) };
-            let label = ["+", "-", "PAN", "RST"][i];
-            if button(&inp, r, label, true, &Btn { fill, text: WHITE }, bs * if i < 2 { 0.6 } else { 0.38 }) {
+            let label = ["+", "-", "RST"][i];
+            if button(&inp, r, label, true, &Btn { fill: rgb(40, 100, 150), text: WHITE }, bs * if i < 2 { 0.6 } else { 0.38 }) {
                 match i {
                     0 => self.zoom = (self.zoom * 1.3).min(4.0),
                     1 => self.zoom = (self.zoom / 1.3).max(0.7),
-                    2 => self.pan_mode = !self.pan_mode,
                     _ => {
                         self.zoom = 1.0;
                         self.pan = Vec2::ZERO;
@@ -1255,7 +1402,7 @@ impl App {
         }
         let dots = ".".repeat(1 + (self.time * 2.0) as usize % 3);
         text_c(&format!("Waiting for an opponent{dots}"), w / 2.0, h * 0.28 + bs * 1.2 + 50.0 * k, 28.0 * k, th.text);
-        text_c("Share the code. They tap Join a Room.", w / 2.0, h * 0.28 + bs * 1.2 + 86.0 * k, 21.0 * k, th.dim);
+        text_c("Your game is listed under Join a Room.", w / 2.0, h * 0.28 + bs * 1.2 + 86.0 * k, 21.0 * k, th.dim);
         if button(&self.inp, Rect::new(w / 2.0 - 100.0 * k, h * 0.78, 200.0 * k, 56.0 * k), "Cancel", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, 24.0 * k) {
             self.leave_match();
         }
@@ -1263,14 +1410,94 @@ impl App {
 
     // ----------------------------------------------------------- placement
 
+    /// Spend the points budget on a fleet.
+    fn builder(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let inp = self.inp;
+        let seed = (get_time() * 1e6) as u64;
+        let mut leave = false;
+        let mut tapped = false;
+        let Some(m) = self.m.as_mut() else { return };
+        let rules = m.rules;
+        let spent: u16 = m.kinds.iter().map(|s| s.cost()).sum();
+        let cells: usize = m.kinds.iter().map(|s| s.len() as usize).sum();
+        draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.02, 0.06, 0.55));
+        text_c("Build your fleet", w / 2.0, h * 0.065, 34.0 * k, th.text);
+        let status = format!("Points {}/{}   ·   Ships {}/{}   ·   Squares {}/{}", spent, rules.budget, m.kinds.len(), MAX_SHIPS, cells, rules.cell_limit());
+        text_c(&status, w / 2.0, h * 0.125, (18.0 * k).min(w * 0.034), rgb(255, 220, 130));
+        let pw = (w * 0.96).min(780.0 * k);
+        let x = (w - pw) / 2.0;
+        let rh = (h * 0.64) / ShipKind::CATALOG.len() as f32 - 6.0;
+        let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        for (i, kind) in ShipKind::CATALOG.iter().enumerate() {
+            let y = h * 0.165 + i as f32 * (rh + 6.0);
+            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.55));
+            text_l(kind.name(), x + 12.0, y + rh * 0.34, (rh * 0.4).min(22.0 * k), WHITE);
+            let note = if rules.specials { format!("{} pts · {}", kind.cost(), kind.weapon().name()) } else { format!("{} pts", kind.cost()) };
+            text_l(&note, x + 12.0, y + rh * 0.75, (rh * 0.27).min(15.0 * k), th.dim);
+            let ps = (rh * 0.34).min(pw * 0.032);
+            pips(x + pw * 0.42, y + rh * 0.5 - ps * 0.5, kind.len(), ps, true);
+            let count = m.kinds.iter().filter(|s| *s == kind).count();
+            let bs = rh - 8.0;
+            let minus = Rect::new(x + pw - bs * 3.0 - 12.0, y + 4.0, bs, bs);
+            let plus = Rect::new(x + pw - bs - 6.0, y + 4.0, bs, bs);
+            let mut bigger = m.kinds.clone();
+            bigger.push(*kind);
+            if button(&inp, minus, "-", count > 0, &style, bs * 0.7) {
+                if let Some(at) = m.kinds.iter().rposition(|s| s == kind) {
+                    m.kinds.remove(at);
+                    tapped = true;
+                }
+            }
+            text_c(&count.to_string(), (minus.x + minus.w + plus.x) / 2.0, y + rh * 0.5, rh * 0.5, WHITE);
+            if button(&inp, plus, "+", rules.check_fleet(&bigger).is_ok(), &style, bs * 0.7) {
+                m.kinds = bigger;
+                m.kinds.sort_by_key(|s| std::cmp::Reverse(s.cost()));
+                tapped = true;
+            }
+        }
+        let bh = (h * 0.08).clamp(42.0, 60.0 * k);
+        let by = h - bh - 12.0;
+        let bw = (pw - 24.0) / 4.0;
+        let at = |i: usize| Rect::new(x + i as f32 * (bw + 8.0), by, bw, bh);
+        if button(&inp, at(0), "Leave", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, bh * 0.36) {
+            leave = true;
+        }
+        if button(&inp, at(1), "Clear", !m.kinds.is_empty(), &style, bh * 0.36) {
+            m.kinds.clear();
+            tapped = true;
+        }
+        if button(&inp, at(2), "Random", true, &style, bh * 0.36) {
+            m.kinds = Fleet::random_kinds(&mut Rng::new(seed), &rules);
+            tapped = true;
+        }
+        if button(&inp, at(3), "Deploy", rules.check_fleet(&m.kinds).is_ok(), &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.4) {
+            m.placing = vec![None; m.kinds.len()];
+            m.held = None;
+            m.building = false;
+            tapped = true;
+        }
+        if tapped {
+            self.audio.play(Sfx::Tap);
+        }
+        if leave {
+            self.leave_match();
+        }
+    }
+
     fn placement(&mut self, th: &Theme) {
+        if self.m.as_ref().is_some_and(|m| m.building) {
+            self.builder(th);
+            return;
+        }
         let (w, h) = (screen_width(), screen_height());
         let k = ui_k();
         let portrait = h > w * 1.05;
         let m = 14.0 * k;
         let top_h = 56.0 * k;
         let (br, tray) = if portrait {
-            let s = (w - 2.0 * m).min((h - top_h) * 0.56 / 1.07);
+            let s = (w - 2.0 * m).min((h - top_h) * 0.54 / 1.07);
             let br = BoardRect::new((w - s) / 2.0, top_h, s);
             let ty = top_h + s * 1.07 + m;
             (br, Rect::new(m, ty, w - 2.0 * m, h - ty - m))
@@ -1286,19 +1513,24 @@ impl App {
         let env = world3d::env(self.theme, th);
         let detail = self.detail;
         let grid = self.grid;
-        let blocked = self.pan_mode || self.multi_touch;
+        let blocked = self.multi_touch;
         let ctrl = self.ctrl_rect;
 
         let inp = self.inp;
         let time = self.time as f32;
+        let right_click = self.right_click.is_some();
+        let seed = (get_time() * 1e6) as u64;
         let mut do_ready = false;
         let mut do_random = false;
         let mut do_leave = false;
-        let mut do_rotate = false;
+        let mut do_rotate = right_click;
+        let mut do_edit = false;
         let mut sfx = vec![];
         {
             let m_ = self.m.as_mut().unwrap();
             let locked = m_.ready_sent;
+            let board = m_.rules.board;
+            let count = m_.kinds.len();
             let cell_at = |p: Vec2| if blocked || ctrl.contains(p) { None } else { cam.cell_at(Side::Own, p) };
 
             // pointer interactions on the board
@@ -1306,11 +1538,7 @@ impl App {
                 if inp.pressed {
                     if let Some(c) = cell_at(inp.pos) {
                         if m_.held.is_none() {
-                            let hit = (0..5).find(|&i| {
-                                m_.placing[i]
-                                    .map(|(o, or)| ship_cells(ShipKind::ALL[i], o, or).contains(&c))
-                                    .unwrap_or(false)
-                            });
+                            let hit = (0..count).find(|&i| m_.placing[i].map(|(o, or)| ship_cells(m_.kinds[i], o, or).contains(&c)).unwrap_or(false));
                             if let Some(i) = hit {
                                 let (o, or) = m_.placing[i].unwrap();
                                 m_.grab = match or {
@@ -1325,18 +1553,19 @@ impl App {
                     }
                 }
                 if let Some((id, or)) = m_.held {
+                    let i = id as usize;
+                    let len = m_.kinds[i].len() as i8;
                     let hov = if inp.down || inp.released { cell_at(inp.pos) } else { None };
-                    m_.ghost = hov.map(|c| ghost_origin(c, or, ShipKind::ALL[id as usize].len() as i8, m_.grab));
+                    m_.ghost = hov.map(|c| ghost_origin(c, or, len, m_.grab, board));
                     if inp.released {
                         let mut placed = false;
                         // tap on a picked-up ship without dragging = rotate in place
                         if let Some((pid, pc, po, por)) = m_.pickup {
                             if pid == id && cell_at(inp.pos) == Some(pc) {
                                 let flipped = por.flip();
-                                let len = ShipKind::ALL[id as usize].len() as i8;
-                                let o2 = ghost_origin(pc, flipped, len, 0);
-                                let (no, nor) = if can_place_at(&m_.placing, id as usize, o2, flipped) { (o2, flipped) } else { (po, por) };
-                                m_.placing[id as usize] = Some((no, nor));
+                                let o2 = ghost_origin(pc, flipped, len, 0, board);
+                                let (no, nor) = if can_place_at(&m_.kinds, &m_.placing, i, o2, flipped, board) { (o2, flipped) } else { (po, por) };
+                                m_.placing[i] = Some((no, nor));
                                 m_.last_orient = nor;
                                 m_.held = None;
                                 placed = true;
@@ -1344,8 +1573,8 @@ impl App {
                         }
                         if !placed {
                             if let Some(o) = m_.ghost {
-                                if can_place_at(&m_.placing, id as usize, o, or) {
-                                    m_.placing[id as usize] = Some((o, or));
+                                if can_place_at(&m_.kinds, &m_.placing, i, o, or, board) {
+                                    m_.placing[i] = Some((o, or));
                                     m_.last_orient = or;
                                     m_.held = None;
                                     sfx.push(Sfx::Peg);
@@ -1356,7 +1585,7 @@ impl App {
                         if !placed {
                             if let Some((pid, _, po, por)) = m_.pickup {
                                 if pid == id {
-                                    m_.placing[id as usize] = Some((po, por)); // snap back
+                                    m_.placing[i] = Some((po, por)); // snap back
                                     m_.held = None;
                                 }
                             }
@@ -1373,7 +1602,8 @@ impl App {
                 let mut mb = Mb::new();
                 if console {
                     if let Some(a) = self.assets.as_ref() {
-                        console::draw_scene(&mut mb, &cam, a, time, None, None, [false; 5], detail, grid, &console::Telemetry { gauges: [1.0, 1.0, 0.0, 0.0], ..Default::default() });
+                        let tel = console::Telemetry { gauges: [1.0, 1.0, 0.0, 0.0], fleet: m_.kinds.clone(), ..Default::default() };
+                        console::draw_scene(&mut mb, &cam, a, time, None, None, &[], detail, grid, &tel);
                     }
                 } else if let Some(a) = self.assets.as_ref() {
                     world3d::draw_environment(&mut mb, &a.shaders, &cam, &env, time, &[Side::Own], grid);
@@ -1384,21 +1614,25 @@ impl App {
                 let o = fo.o;
                 let lift = if console { 0.12 } else { world3d::TILE_Y };
                 let fade = if locked { 0.85 } else { 1.0 };
-                for i in 0..5 {
+                for i in 0..count {
                     if let Some((org, or)) = m_.placing[i] {
-                        world3d::draw_ship(&mut mb, o, org, ShipKind::ALL[i], or, 0, false, time, i as f32 * 1.7, fade, console);
+                        mb.warp = Some(world3d::scaled(o));
+                        world3d::draw_ship(&mut mb, o, org, m_.kinds[i], or, 0, false, time, i as f32 * 1.7, fade, console);
+                        mb.warp = None;
                     }
                 }
                 if let (Some((id, or)), Some(g), true) = (m_.held, m_.ghost, inp.down) {
-                    let ok = can_place_at(&m_.placing, id as usize, g, or);
+                    let ok = can_place_at(&m_.kinds, &m_.placing, id as usize, g, or, board);
                     let col = if ok { Color::new(0.3, 1.0, 0.5, 0.4) } else { Color::new(1.0, 0.3, 0.3, 0.45) };
-                    let kind = ShipKind::ALL[id as usize];
+                    let kind = m_.kinds[id as usize];
                     for c in ship_cells(kind, g, or) {
-                        if c.in_bounds() {
+                        if c.on(board) {
                             world3d::draw_tile(&mut mb, &fo, c, col, lift);
                         }
                     }
+                    mb.warp = Some(world3d::scaled(o));
                     world3d::draw_ship(&mut mb, o, g, kind, or, 0, false, time, id as f32, 0.7, console);
+                    mb.warp = None;
                 }
                 mb.flush();
                 if let Some(a) = self.assets.as_ref() {
@@ -1408,30 +1642,33 @@ impl App {
                 if !console {
                     board_labels(&cam, Side::Own, th, "YOUR WATERS");
                 }
-                text_c("Deploy your fleet", w / 2.0, top_h * 0.5, 30.0 * k, th.text);
+                text_c("Deploy your fleet", br.x + br.size / 2.0, top_h * 0.5, 28.0 * k, th.text);
             }
 
-            // tray
-            let n = 5;
-            let g = 8.0 * k;
-            let (cw, ch, cols) = if portrait { ((tray.w - g * 4.0) / 5.0, tray.h * 0.4, 5) } else { (tray.w, ((tray.h * 0.5) - g * 4.0) / 5.0, 1) };
-            let _ = n;
-            for i in 0..5usize {
-                let r = if cols == 5 { Rect::new(tray.x + i as f32 * (cw + g), tray.y, cw, ch) } else { Rect::new(tray.x, tray.y + i as f32 * (ch + g), cw, ch) };
+            // tray: one card per ship, wrapping into columns for big fleets
+            let g = 6.0 * k;
+            let cols = if portrait { 4 } else if count > 6 { 2 } else { 1 };
+            let rows = count.div_ceil(cols).max(1);
+            let list_h = tray.h * if portrait { 0.62 } else { 0.56 };
+            let cw = (tray.w - g * (cols as f32 - 1.0)) / cols as f32;
+            let ch = ((list_h - g * (rows as f32 - 1.0)) / rows as f32).min(62.0 * k);
+            for i in 0..count {
+                let r = Rect::new(tray.x + (i % cols) as f32 * (cw + g), tray.y + (i / cols) as f32 * (ch + g), cw, ch);
                 let placed = m_.placing[i].is_some();
                 let held = m_.held.map(|(id, _)| id as usize == i).unwrap_or(false);
-                fill_round(r.x, r.y, r.w, r.h, 10.0, if placed { Color::new(0.1, 0.35, 0.2, 0.8) } else { Color::new(0.04, 0.08, 0.14, 0.78) });
+                fill_round(r.x, r.y, r.w, r.h, 8.0, if placed { Color::new(0.1, 0.35, 0.2, 0.85) } else { Color::new(0.04, 0.08, 0.14, 0.82) });
                 if held {
                     draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, th.accent);
                 }
-                let kind = ShipKind::ALL[i];
-                if cols == 5 {
-                    text_c(kind.name(), r.x + r.w / 2.0, r.y + r.h * 0.3, (r.h * 0.3).min(26.0 * k), WHITE);
-                    pips(r.x + r.w / 2.0 - kind.len() as f32 * r.h * 0.09, r.y + r.h * 0.62, kind.len(), r.h * 0.16, placed);
-                } else {
-                    text_l(kind.name(), r.x + 12.0 * k, r.y + r.h * 0.5, (r.h * 0.52).min(32.0 * k), WHITE);
-                    pips(r.x + r.w - kind.len() as f32 * r.h * 0.36 - 10.0, r.y + r.h * 0.5 - r.h * 0.14, kind.len(), r.h * 0.28, placed);
+                let kind = m_.kinds[i];
+                let mut size = (r.h * 0.42).min(24.0 * k);
+                let wide = measure_text(kind.name(), None, size as u16, 1.0).width;
+                if wide > r.w * 0.9 {
+                    size *= r.w * 0.9 / wide;
                 }
+                text_c(kind.name(), r.x + r.w / 2.0, r.y + r.h * 0.33, size, WHITE);
+                let ps = (r.h * 0.2).min(r.w / 9.0);
+                pips(r.x + r.w / 2.0 - kind.len() as f32 * (ps + 2.0) * 0.5, r.y + r.h * 0.65, kind.len(), ps, placed);
                 if !locked && inp.tapped_in(r) && m_.held.is_none() {
                     let or = m_.placing[i].map(|p| p.1).unwrap_or(m_.last_orient);
                     m_.placing[i] = None;
@@ -1441,57 +1678,61 @@ impl App {
                 }
             }
 
-            // buttons
-            let by = if cols == 5 { tray.y + ch + g * 2.0 } else { tray.y + tray.h * 0.52 };
-            let bh = if cols == 5 { (tray.h - ch - g * 4.0) / 2.0 } else { (tray.h * 0.48 - g * 4.0) / 4.0 };
-            let bh = bh.clamp(44.0, 70.0 * k);
-            let row = |i: usize| Rect::new(tray.x, by + i as f32 * (bh + g), tray.w, bh);
-            let (rot_r, rnd_r, rdy_r, back_r) = if cols == 5 {
-                let bw = (tray.w - g * 3.0) / 4.0;
-                (Rect::new(tray.x, by, bw, bh), Rect::new(tray.x + bw + g, by, bw, bh), Rect::new(tray.x + 2.0 * (bw + g), by, bw, bh), Rect::new(tray.x + 3.0 * (bw + g), by, bw, bh))
-            } else {
-                (row(0), row(1), row(2), row(3))
-            };
+            // buttons, two to a row
+            let editable = m_.rules.budget > 0;
+            let by = tray.y + list_h + g * 2.0;
+            let lines = if editable { 3.0 } else { 2.0 };
+            let bh = ((tray.y + tray.h - by - g * (lines - 1.0)) / lines).min(62.0 * k);
+            let bw = (tray.w - g) / 2.0;
+            let at = |c: usize, r: usize| Rect::new(tray.x + c as f32 * (bw + g), by + r as f32 * (bh + g), bw, bh);
             let all = m_.placing.iter().all(|p| p.is_some());
             let neutral = Btn { fill: rgb(48, 74, 110), text: WHITE };
-            if button(&inp, rot_r, "Rotate", !locked && m_.held.is_some(), &neutral, bh * 0.4) {
+            let text = (bh * 0.38).min(bw * 0.17);
+            if button(&inp, at(0, 0), "Rotate", !locked && m_.held.is_some(), &neutral, text) {
                 do_rotate = true;
             }
-            if button(&inp, rnd_r, "Randomize", !locked, &neutral, bh * 0.4) {
+            if button(&inp, at(1, 0), "Randomize", !locked, &neutral, text) {
                 do_random = true;
             }
-            if button(&inp, rdy_r, if locked { "Waiting…" } else { "READY!" }, !locked && all, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
-                do_ready = true;
-            }
-            if button(&inp, back_r, "Leave", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, bh * 0.4) {
+            if button(&inp, at(0, 1), "Leave", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, text) {
                 do_leave = true;
             }
+            if button(&inp, at(1, 1), if locked { "Waiting..." } else { "READY!" }, !locked && all, &Btn { fill: rgb(30, 140, 80), text: WHITE }, text) {
+                do_ready = true;
+            }
+            if editable && button(&inp, Rect::new(tray.x, by + 2.0 * (bh + g), tray.w, bh), "Edit fleet", !locked, &neutral, text) {
+                do_edit = true;
+            }
             if locked {
-                let msg = if m_.opp_ready { "Starting..." } else { "Waiting for your opponent to deploy…" };
-                text_c(msg, br.x + br.size / 2.0, br.y + br.size * 0.5, 26.0 * k, Color::new(1.0, 1.0, 1.0, 0.95));
+                let msg = if m_.opp_ready { "Starting..." } else { "Waiting for your opponent to deploy..." };
+                text_c(msg, br.x + br.size / 2.0, br.y + br.size * 0.5, 24.0 * k, Color::new(1.0, 1.0, 1.0, 0.95));
             }
-            if m_.held.is_some() && !inp.down {
-                text_c("Tap or drag onto your waters  ·  tap a placed ship to rotate it", w / 2.0, h - 14.0 * k, 17.0 * k, alpha(th.dim, 0.9));
-            }
-            if do_rotate {
+            if do_rotate && !locked {
                 if let Some((id, or)) = m_.held {
                     m_.held = Some((id, or.flip()));
                 }
             }
             if do_random {
-                let mut rng = Rng::new((get_time() * 1e6) as u64);
-                let f = Fleet::random(&mut rng);
+                let f = Fleet::scatter(&mut Rng::new(seed), &m_.kinds, board);
                 for (i, s) in f.ships.iter().enumerate() {
                     m_.placing[i] = Some((s.origin, s.orient));
                 }
                 m_.held = None;
                 m_.pickup = None;
+                sfx.push(Sfx::Tap);
+            }
+            if do_edit {
+                m_.building = true;
+                m_.held = None;
+                m_.pickup = None;
             }
             if do_ready {
-                let ships: Vec<Placement> = (0..5).map(|i| {
-                    let (o, or) = m_.placing[i].unwrap();
-                    Placement { id: i as u8, origin: o, orient: or }
-                }).collect();
+                let ships: Vec<Placement> = (0..count)
+                    .map(|i| {
+                        let (o, or) = m_.placing[i].unwrap();
+                        Placement { id: i as u8, kind: m_.kinds[i], origin: o, orient: or }
+                    })
+                    .collect();
                 m_.ready_sent = true;
                 net::send(&ClientMsg::PlaceFleet { ships });
                 sfx.push(Sfx::Ready);
@@ -1653,13 +1894,13 @@ impl App {
         let mut mb = Mb::new();
         if console {
             if let Some(a) = self.assets.as_ref() {
-                let mut sunk = [false; 5];
+                let mut sunk = vec![false; m.enemy_kinds.len()];
                 for s in &m.enemy_sunk {
-                    if (s.id as usize) < 5 {
-                        sunk[s.id as usize] = true;
+                    if let Some(f) = sunk.get_mut(s.id as usize) {
+                        *f = true;
                     }
                 }
-                console::draw_scene(&mut mb, cam, a, t, lit.0, lit.1, sunk, self.detail, self.grid, &self.telemetry());
+                console::draw_scene(&mut mb, cam, a, t, lit.0, lit.1, &sunk, self.detail, self.grid, &self.telemetry());
             }
         } else if let Some(a) = self.assets.as_ref() {
             world3d::draw_environment(&mut mb, &a.shaders, cam, &e, t, &[Side::Own, Side::Enemy], self.grid);
@@ -1678,18 +1919,50 @@ impl App {
                 }
             }
         }
-        let reticle_weapon = if m.rules.mode.is_realtime() {
-            m.sel.and_then(|i| m.fleet.get(i as usize)).map(|v| v.kind.weapon()).unwrap_or(Weapon::Single)
-        } else {
-            Weapon::Single
-        };
+        let reticle_weapon = m.sel.and_then(|i| m.fleet.get(i as usize)).map_or(Weapon::Single, |v| armed(&m.rules, v));
+        let board = m.rules.board;
+        // sonar: the swept area flashes, contacts glow and then fade as the ships may have moved
+        if let Some((contacts, centre, radius, born)) = &m.sonar {
+            let age = (now - born) as f32;
+            if age < 12.0 {
+                let fade = (1.0 - (age - 8.0) / 4.0).clamp(0.0, 1.0);
+                for dy in -radius..=*radius {
+                    for dx in -radius..=*radius {
+                        let c = centre.offset(dx, dy);
+                        if !c.on(board) {
+                            continue;
+                        }
+                        let found = contacts.contains(&c);
+                        let pulse = 0.5 + 0.5 * (t * 5.0).sin();
+                        let col = if found { Color::new(0.4, 1.0, 0.5, (0.45 + 0.35 * pulse) * fade) } else { Color::new(0.3, 0.9, 1.0, 0.16 * fade) };
+                        world3d::draw_tile(&mut mb, &fr_en, c, col, lift + 0.01);
+                    }
+                }
+            }
+        }
+        if let Some((centre, radius, born)) = m.swept {
+            let age = (now - born) as f32;
+            if age < 3.0 {
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        let c = centre.offset(dx, dy);
+                        if c.on(board) {
+                            world3d::draw_tile(&mut mb, &fr_own, c, Color::new(1.0, 0.8, 0.2, 0.35 * (1.0 - age / 3.0)), lift);
+                        }
+                    }
+                }
+            }
+        }
         if !over {
             if let Some(rc) = m.reticle {
-                for &(dx, dy) in weapon_cells(reticle_weapon) {
+                let r = m.rules.ping_radius();
+                let area: Vec<(i8, i8)> = if m.ping_armed { (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y))).collect() } else { weapon_cells(reticle_weapon).to_vec() };
+                for (dx, dy) in area {
                     let c = rc.offset(dx, dy);
-                    if c.in_bounds() {
-                        let a = if (dx, dy) == (0, 0) { 0.5 } else { 0.32 };
-                        world3d::draw_tile(&mut mb, &fr_en, c, Color::new(1.0, 0.25, 0.2, a), lift);
+                    if c.on(board) {
+                        let a = if (dx, dy) == (0, 0) { 0.5 } else { 0.3 };
+                        let col = if m.ping_armed { Color::new(0.2, 0.9, 1.0, a) } else { Color::new(1.0, 0.25, 0.2, a) };
+                        world3d::draw_tile(&mut mb, &fr_en, c, col, lift);
                     }
                 }
             }
@@ -1716,7 +1989,9 @@ impl App {
                 let p = sinking(false, v.id);
                 let raise = if console { 0.0 } else { 0.4 * (1.0 - ease(p)) };
                 let drop = if console { 0.42 } else { 0.22 };
-                mb.warp = Some(Mat4::from_translation(Vec3::Y * raise) * world3d::sink_warp(corner, v.kind.len(), vertical, p, drop, v.id as f32 * 3.0 + 1.0));
+                mb.warp = Some(world3d::scaled(fr_own.o + up) * Mat4::from_translation(Vec3::Y * raise) * world3d::sink_warp(corner, v.kind.len(), vertical, p, drop, v.id as f32 * 3.0 + 1.0));
+            } else {
+                mb.warp = Some(world3d::scaled(fr_own.o + up));
             }
             world3d::draw_ship(&mut mb, fr_own.o + up, v.origin, v.kind, v.orient, v.damage, v.is_sunk(), t, v.id as f32 * 1.7, 1.0, console);
             mb.warp = None;
@@ -1745,16 +2020,19 @@ impl App {
             let corner = vec3(s.origin.x as f32, 0.0, s.origin.y as f32);
             if console {
                 // laid onto the upright board: its water plane becomes the face of the lid
-                let face = Mat4::from_cols(fr_en.u.extend(0.0), (fr_en.n * 0.8).extend(0.0), fr_en.v.extend(0.0), (fr_en.o + fr_en.n * 0.05).extend(1.0));
+                let face = Mat4::from_cols(fr_en.u.extend(0.0), (fr_en.n * 0.8 * world3d::square()).extend(0.0), fr_en.v.extend(0.0), (fr_en.o + fr_en.n * 0.05).extend(1.0));
                 let sunk_in = Mat4::from_translation(Vec3::Y * (-(1.0 - risen) * 1.1));
                 let heel = if *wreck { world3d::sink_warp(corner, s.kind.len(), vertical, p, 0.3, seed) } else { Mat4::IDENTITY };
                 mb.warp = Some(face * sunk_in * heel);
                 world3d::draw_ship(&mut mb, Vec3::ZERO, s.origin, s.kind, s.orient, if *wreck { 0xFF } else { 0 }, *wreck, t, s.id as f32 * 1.7, 1.0, true);
             } else {
                 let up = world3d::ride(cam.origin(Side::Enemy), s.origin, s.kind.len(), vertical, t, cam.target) - Vec3::Y * ((1.0 - risen) * 1.2);
+                let fit = world3d::scaled(fr_en.o + up);
                 if *wreck {
                     let raise = Mat4::from_translation(Vec3::Y * (0.4 * (1.0 - ease(p))));
-                    mb.warp = Some(raise * world3d::sink_warp(fr_en.o + up + corner, s.kind.len(), vertical, p, 0.22, seed));
+                    mb.warp = Some(fit * raise * world3d::sink_warp(fr_en.o + up + corner, s.kind.len(), vertical, p, 0.22, seed));
+                } else {
+                    mb.warp = Some(fit);
                 }
                 world3d::draw_ship(&mut mb, fr_en.o + up, s.origin, s.kind, s.orient, if *wreck { 0xFF } else { 0 }, *wreck, t, s.id as f32 * 1.7, 1.0, false);
             }
@@ -1768,7 +2046,10 @@ impl App {
         for (marks, side) in [(&m.own_marks, Side::Own), (&m.enemy_marks, Side::Enemy)] {
             let n = cam.frame(side).n;
             for (c, mk) in marks.iter() {
-                world3d::draw_peg(&mut mb, cam.cell_center(side, *c), n, mk.hit, (now - mk.born) as f32);
+                let at = cam.cell_center(side, *c);
+                mb.warp = Some(world3d::scaled(at));
+                world3d::draw_peg(&mut mb, at, n.normalize(), mk.hit, (now - mk.born) as f32);
+                mb.warp = None;
             }
         }
         // wounded ships burn: scorch and embers now, shaded flames once the solid scene is down
@@ -1782,7 +2063,7 @@ impl App {
                     let pos = cam.cell_center(Side::Own, c) + vec3(0.0, dy, 0.0) + up;
                     let seed = c.x as f32 * 3.1 + c.y as f32 * 1.3;
                     world3d::draw_burn(&mut mb, cam, pos, t, seed);
-                    fires.push(fx::Fire { pos, seed, size: if v.is_sunk() { 1.18 } else { 1.45 } });
+                    fires.push(fx::Fire { pos, seed, size: world3d::square() * if v.is_sunk() { 1.18 } else { 1.45 } });
                 }
             }
         }
@@ -1792,7 +2073,7 @@ impl App {
                     let pos = cam.cell_center(Side::Enemy, c) + vec3(0.0, 0.06, 0.0);
                     let seed = c.x as f32 * 3.1 + c.y as f32 * 1.3;
                     world3d::draw_burn(&mut mb, cam, pos, t, seed);
-                    fires.push(fx::Fire { pos, seed, size: 0.72 });
+                    fires.push(fx::Fire { pos, seed, size: 0.72 * world3d::square() });
                 }
             }
         }
@@ -1897,12 +2178,13 @@ impl App {
         let mut cycle_view = false;
         let mut open_settings = false;
         let mut toast_msg: Option<&'static str> = None;
-        let (queue_on, direct, pan_mode, multi, ctrl) = (self.queueing, self.direct, self.pan_mode, self.multi_touch, self.ctrl_rect);
+        let (queue_on, direct, multi, ctrl) = (self.queueing, self.direct, self.multi_touch, self.ctrl_rect);
+        let right_click = self.right_click;
         let console = self.console;
         let mut strip_letter = self.strip_letter;
         {
             let m = self.m.as_mut().unwrap();
-            let rt = m.rules.mode.is_realtime();
+            let rt = m.rules.realtime;
             let over = matches!(m.phase, Phase::Over { .. });
             if over {
                 m.queue.clear();
@@ -1956,25 +2238,37 @@ impl App {
             }
 
             // ---- pointer aiming
-            let floating = if lay.hud.w > lay.hud.h * 6.0 && !over && m.rules.mode.allows_move() { (lay.hud.h * 0.66).max(40.0) + 8.0 } else { 0.0 };
+            let floating = if lay.hud.w > lay.hud.h * 6.0 && !over && (m.rules.moving || m.rules.pings > 0) { (lay.hud.h * 0.66).max(40.0) + 8.0 } else { 0.0 };
             let in_scene = |p: Vec2| p.y > lay.top_h && p.y < lay.hud.y - floating && !ctrl.contains(p);
-            let aim_ok = !over && !pan_mode && !multi && in_scene(inp.press_pos) && lay.cam.cell_at(Side::Enemy, inp.press_pos).is_some();
-            let mut direct_target: Option<Coord> = None;
+            let aim_ok = !over && !multi && in_scene(inp.press_pos) && lay.cam.cell_at(Side::Enemy, inp.press_pos).is_some();
+            // a left click (or tap) released on enemy water
+            let mut tapped: Option<Coord> = None;
             if aim_ok && (inp.down || inp.pressed || inp.released) {
                 if let Some(c) = lay.cam.cell_at(Side::Enemy, inp.pos) {
                     m.reticle = Some(c);
-                    if direct && inp.released {
-                        direct_target = Some(c);
+                    if inp.released {
+                        tapped = Some(c);
                     }
                 }
             }
+            // a right click cancels: sonar first, then the queued shot under the pointer, else the latest
+            if let Some(p) = right_click.filter(|p| !over && in_scene(*p)) {
+                if m.ping_armed {
+                    m.ping_armed = false;
+                } else if let Some(at) = lay.cam.cell_at(Side::Enemy, p).and_then(|c| m.queue.iter().position(|q| q.1 == c)) {
+                    m.queue.remove(at);
+                } else if m.queue.pop().is_none() {
+                    m.reticle = None;
+                }
+                sfx.push(Sfx::Tap);
+            }
             // console strip: pick a letter, then a number, then FIRE/ENTER (like the real game)
             let mut strip_fire = false;
-            if console && !over && !pan_mode && !multi && inp.released && in_scene(inp.press_pos) {
+            if console && !over && !multi && inp.released && in_scene(inp.press_pos) {
                 let st = console::strip();
                 let hit_at = |p: Vec2| st.pick(&lay.cam, p);
                 match (hit_at(inp.press_pos), hit_at(inp.pos)) {
-                    (Some(console::StripHit::Button(a)), Some(console::StripHit::Button(b))) if a == b => {
+                    (Some(console::StripHit::Button(a)), Some(console::StripHit::Button(b))) if a == b && (a as i8) < m.rules.board => {
                         let cur = m.reticle.unwrap_or(Coord::new(0, 0));
                         m.reticle = Some(if strip_letter { Coord::new(cur.x, a as i8) } else { Coord::new(a as i8, cur.y) });
                         strip_letter = !strip_letter;
@@ -1986,7 +2280,7 @@ impl App {
                 }
             }
             // tap an own ship to select it
-            if !over && !pan_mode && !multi && inp.released && in_scene(inp.press_pos) {
+            if !over && !multi && inp.released && in_scene(inp.press_pos) {
                 if let (Some(a), Some(b)) = (lay.cam.cell_at(Side::Own, inp.press_pos), lay.cam.cell_at(Side::Own, inp.pos)) {
                     if a == b {
                         if let Some(v) = m.fleet.iter().find(|v| !v.is_sunk() && v.cells().contains(&a)) {
@@ -2011,10 +2305,11 @@ impl App {
             let g = hud.w * 0.008;
             let single = hud.w > hud.h * 6.0;
             let cards_w = if single { hud.w * 0.74 } else { hud.w };
-            let cw = (cards_w - g * 6.0) / 5.0;
+            let slots = m.fleet.len().max(1);
+            let cw = (cards_w - g * (slots as f32 + 1.0)) / slots as f32;
             let ch = if single { hud.h - g } else { hud.h * 0.57 };
             if !m.fleet.is_empty() && !(single && over) {
-                for i in 0..5usize {
+                for i in 0..slots {
                     let r = Rect::new(hud.x + g + i as f32 * (cw + g), hud.y + g, cw, ch - g);
                     if let Some(v) = m.fleet.get(i) {
                         draw_card(r, v, th, m.sel == Some(i as u8), srv_now, rt, time, k);
@@ -2054,7 +2349,8 @@ impl App {
                             let (sid, target) = m.queue.remove(i);
                             sends.push(ClientMsg::Fire { ship: sid, target });
                             if let Some(f) = m.fleet.get_mut(sid as usize) {
-                                f.fire_ready = srv_now + f.kind.weapon().cooldown_ms();
+                                let wait = if m.rules.specials { f.kind.weapon() } else { Weapon::Single }.cooldown_ms();
+                                f.fire_ready = srv_now + wait;
                             }
                             sfx.push(Sfx::Tap);
                         }
@@ -2087,7 +2383,28 @@ impl App {
                     }
                     None => false,
                 };
-                let have_target = m.reticle.is_some();
+                // while reloading or waiting your turn, a click simply places a queued shot
+                let waiting = queue_on && !ready_now;
+                let mut ping_at: Option<Coord> = None;
+                let mut direct_target: Option<Coord> = None;
+                if m.ping_armed {
+                    ping_at = tapped;
+                } else if let Some(c) = tapped {
+                    if waiting {
+                        if shooter.is_some() && !m.queue.iter().any(|q| q.1 == c) {
+                            if m.queue.len() < 2 {
+                                m.queue.push((shooter.map_or(0, |v| v.id), c));
+                                sfx.push(Sfx::Tap);
+                            } else {
+                                toast_msg = Some("Queue is full - right click to cancel");
+                            }
+                        }
+                    } else if direct {
+                        direct_target = Some(c);
+                    }
+                }
+                let qlen = m.queue.len();
+                let have_target = m.reticle.is_some() && !m.ping_armed;
                 let can_fire = ready_now && have_target;
                 let can_queue = queue_on && !ready_now && shooter.is_some() && have_target && qlen < 2;
                 let enabled = can_fire || can_queue;
@@ -2099,16 +2416,17 @@ impl App {
                 let queue_mode = can_queue && !can_fire;
                 let key_fire = is_key_pressed(KeyCode::Space);
                 let plain_label = if queue_mode { "QUEUE" } else if console { "FIRE/ENTER" } else { "FIRE!" };
-                let fire_label = if rt && sel_view.is_some() { "" } else { plain_label };
+                let two_line = m.rules.specials && sel_view.is_some();
+                let fire_label = if two_line { "" } else { plain_label };
                 let fill = if queue_mode { rgb(40, 120, 170) } else { rgb(200, 40, 34) };
                 let label_size = (fire_r.h * 0.42).min(fire_r.w * 0.17);
                 let fire_clicked = button(&inp, fire_r, fire_label, enabled, &Btn { fill, text: WHITE }, label_size);
-                if rt {
+                if two_line {
                     if let Some(v) = sel_view {
-                        let wp = v.kind.weapon();
+                        let wp = armed(&m.rules, &v);
                         let tc = if enabled { WHITE } else { Color::new(0.8, 0.82, 0.85, 0.8) };
                         text_c(plain_label, fire_r.x + fire_r.w / 2.0, fire_r.y + fire_r.h * 0.36, (fire_r.h * 0.36).min(fire_r.w * 0.15), tc);
-                        let sub = if queue_mode { format!("{}/2 queued · fires when ready", qlen) } else { format!("{} · {} cells", wp.name(), wp.offsets().len()) };
+                        let sub = if queue_mode { format!("{}/2 queued", qlen) } else { format!("{} · {} cells", wp.name(), wp.offsets().len()) };
                         text_c(&sub, fire_r.x + fire_r.w / 2.0, fire_r.y + fire_r.h * 0.77, (fire_r.h * 0.2).clamp(11.0, 17.0 * k), alpha(tc, 0.9));
                     }
                 }
@@ -2117,6 +2435,14 @@ impl App {
                         m.queue.clear();
                         sfx.push(Sfx::Tap);
                     }
+                }
+                if m.ping_armed && strip_fire {
+                    ping_at = m.reticle;
+                    strip_fire = false;
+                }
+                if let Some(target) = ping_at {
+                    sends.push(ClientMsg::Ping { target });
+                    m.ping_armed = false;
                 }
                 let want = fire_clicked || (key_fire && enabled) || direct_target.is_some() || strip_fire;
                 if want {
@@ -2127,7 +2453,7 @@ impl App {
                                 sends.push(ClientMsg::Fire { ship: v.id, target });
                                 if rt {
                                     if let Some(f) = m.fleet.get_mut(v.id as usize) {
-                                        f.fire_ready = srv_now + v.kind.weapon().cooldown_ms();
+                                        f.fire_ready = srv_now + armed(&m.rules, &v).cooldown_ms();
                                     }
                                 } else {
                                     m.busy = true;
@@ -2146,9 +2472,35 @@ impl App {
                     }
                 }
                 // movement pad / hint
-                let allows = m.rules.mode.allows_move();
-                if allows {
+                // sonar sits at the end of the move pad, or at the left when ships can't move
+                let allows = m.rules.moving;
+                let mut hint_x = 0.0;
+                if m.rules.pings > 0 {
                     let bs = row_h.min((fire_r.x - hud.x - g * 3.0) / 5.3);
+                    let pr = if allows {
+                        let bs = row_h.min((hud.w * 0.6) / 7.5);
+                        Rect::new(hud.x + g + 4.0 * (bs + g * 0.5) + bs * 1.3 + g, row_y, bs * 1.9, row_h)
+                    } else {
+                        hint_x = bs * 2.0 + g;
+                        Rect::new(hud.x, row_y, bs * 2.0, row_h)
+                    };
+                    let charged = if rt { srv_now >= m.ping_ready } else { m.my_turn && !m.busy && m.ping_ready == 0 };
+                    let label = if m.pings_left >= UNLIMITED {
+                        "PING".to_string()
+                    } else if rt && !charged && m.pings_left > 0 {
+                        format!("PING {:.0}s", (m.ping_ready - srv_now) as f32 / 1000.0)
+                    } else {
+                        format!("PING {}", m.pings_left)
+                    };
+                    let fill = if m.ping_armed { rgb(20, 170, 150) } else { rgb(30, 100, 130) };
+                    let ok = m.pings_left > 0 && charged;
+                    if (button(&inp, pr, &label, ok, &Btn { fill, text: WHITE }, (row_h * 0.4).min(pr.w * 0.2))) || (ok && is_key_pressed(KeyCode::P)) {
+                        m.ping_armed = !m.ping_armed;
+                        sfx.push(Sfx::Tap);
+                    }
+                }
+                if allows {
+                    let bs = row_h.min((hud.w * 0.6) / 7.5);
                     let can_move = match sel_view {
                         Some(v) if !v.is_sunk() => {
                             if rt { srv_now >= v.move_ready } else { m.my_turn && !m.busy }
@@ -2194,12 +2546,14 @@ impl App {
                         }
                     }
                 } else {
-                    let hint = if m.busy {
+                    let hint = if m.ping_armed {
+                        "Tap enemy waters to ping - right click cancels".to_string()
+                    } else if m.busy {
                         "Bomb away...".to_string()
                     } else if m.my_turn {
                         if direct { "Tap enemy waters to fire!".to_string() } else { "Tap enemy waters to aim, then FIRE!".to_string() }
                     } else if queue_on {
-                        format!("Enemy aiming · aim and QUEUE up to 2 shots ({}/2)", m.queue.len())
+                        format!("Click to queue shots, right click cancels ({}/2)", m.queue.len())
                     } else {
                         "Hold fire — enemy is aiming".to_string()
                     };
@@ -2207,13 +2561,13 @@ impl App {
                     let mid = row_y + row_h * if single { 0.74 } else { 0.5 };
                     if single {
                         let wide = measure_text(&hint, None, size as u16, 1.0).width;
-                        fill_round(hud.x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0, Color::new(0.0, 0.0, 0.0, 0.55));
+                        fill_round(hud.x + hint_x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0, Color::new(0.0, 0.0, 0.0, 0.55));
                     }
-                    text_l(&hint, hud.x + if single { 11.0 } else { g * 2.0 }, mid, size, th.text);
+                    text_l(&hint, hud.x + hint_x + if single { 11.0 } else { g * 2.0 }, mid, size, th.text);
                 }
             }
             // digits select ships
-            for (i, key) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5].iter().enumerate() {
+            for (i, key) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6, KeyCode::Key7, KeyCode::Key8, KeyCode::Key9].iter().enumerate() {
                 if is_key_pressed(*key) {
                     if m.fleet.get(i).map(|v| !v.is_sunk()).unwrap_or(false) {
                         m.sel = Some(i as u8);
@@ -2254,46 +2608,53 @@ fn ship_cells(kind: ShipKind, o: Coord, or: Orient) -> Vec<Coord> {
     battleship_core::Ship::new(kind, o, or).cells()
 }
 
-fn ghost_origin(c: Coord, or: Orient, len: i8, grab: i8) -> Coord {
+fn ghost_origin(c: Coord, or: Orient, len: i8, grab: i8, board: i8) -> Coord {
     match or {
-        Orient::H => Coord::new((c.x - grab).clamp(0, battleship_core::BOARD - len), c.y),
-        Orient::V => Coord::new(c.x, (c.y - grab).clamp(0, battleship_core::BOARD - len)),
+        Orient::H => Coord::new((c.x - grab).clamp(0, board - len), c.y),
+        Orient::V => Coord::new(c.x, (c.y - grab).clamp(0, board - len)),
     }
 }
 
-fn can_place_at(placing: &[Option<(Coord, Orient)>; 5], id: usize, o: Coord, or: Orient) -> bool {
-    let cells = ship_cells(ShipKind::ALL[id], o, or);
-    if cells.iter().any(|c| !c.in_bounds()) {
+fn can_place_at(kinds: &[ShipKind], placing: &[Option<(Coord, Orient)>], id: usize, o: Coord, or: Orient, board: i8) -> bool {
+    let cells = ship_cells(kinds[id], o, or);
+    if cells.iter().any(|c| !c.on(board)) {
         return false;
     }
-    for (j, p) in placing.iter().enumerate() {
-        if j == id {
-            continue;
+    placing.iter().enumerate().all(|(j, p)| match p {
+        Some((po, por)) if j != id => {
+            let other = ship_cells(kinds[j], *po, *por);
+            !cells.iter().any(|c| other.contains(c))
         }
-        if let Some((po, por)) = p {
-            let other = ship_cells(ShipKind::ALL[j], *po, *por);
-            if cells.iter().any(|c| other.contains(c)) {
-                return false;
-            }
-        }
+        _ => true,
+    })
+}
+
+/// The pattern a ship fires right now: its special if the match allows it and it is loaded.
+fn armed(rules: &RuleSet, v: &ShipView) -> Weapon {
+    if rules.specials && (rules.realtime || v.reload == 0) {
+        v.kind.weapon()
+    } else {
+        Weapon::Single
     }
-    true
 }
 
 /// Column letters, row numbers and a title around a 3D board, drawn in 2D at projected positions.
 fn board_labels(cam: &Cam, side: Side, th: &Theme, title: &str) {
     let o = cam.origin(side);
-    let cpx = cam.cell_px(vec3(o.x + 5.0, 0.0, o.y + 5.0));
-    let ls = (cpx * 0.42).clamp(10.0, 26.0);
-    for i in 0..10 {
+    let n = world3d::board();
+    let k = world3d::square();
+    let cpx = cam.cell_px(vec3(o.x + 5.0, 0.0, o.y + 5.0)) * k;
+    let ls = (cpx * 0.42).clamp(9.0, 26.0);
+    for i in 0..n {
         let letter = (b'A' + i as u8) as char;
-        let p = cam.project(vec3(o.x + i as f32 + 0.5, 0.1, o.y - 0.75));
+        let along = (i as f32 + 0.5) * k;
+        let p = cam.project(vec3(o.x + along, 0.1, o.y - 0.75));
         text_c(&letter.to_string(), p.x, p.y, ls, th.text);
-        let p = cam.project(vec3(o.x - 0.8, 0.1, o.y + i as f32 + 0.5));
+        let p = cam.project(vec3(o.x - 0.8, 0.1, o.y + along));
         text_c(&(i + 1).to_string(), p.x, p.y, ls, th.text);
     }
     let tp = cam.project(vec3(o.x + 5.0, 0.2, o.y - 1.7));
-    text_c(title, tp.x, tp.y, (cpx * 0.6).clamp(13.0, 30.0), th.text);
+    text_c(title, tp.x, tp.y, (cpx * 0.7).clamp(13.0, 30.0), th.text);
 }
 
 fn pips(x: f32, y: f32, n: u8, size: f32, filled: bool) {
@@ -2346,7 +2707,7 @@ fn draw_card(r: Rect, v: &ShipView, th: &Theme, selected: bool, srv_now: u64, rt
     text_c(name, r.x + r.w / 2.0, r.y + r.h * 0.27, ns, if sunk { rgb(255, 120, 110) } else { WHITE });
     // hit pips
     let n = v.kind.len();
-    let busy = rt || sunk;
+    let busy = rt || sunk || v.reload > 0;
     let ps = (r.h * if busy { 0.15 } else { 0.2 }).min(r.w / (n as f32 + 2.0));
     let px = r.x + (r.w - n as f32 * (ps + 2.0)) / 2.0;
     for i in 0..n {
@@ -2357,6 +2718,8 @@ fn draw_card(r: Rect, v: &ShipView, th: &Theme, selected: bool, srv_now: u64, rt
     let ss = (r.h * 0.22).clamp(10.0, 16.0 * k);
     if sunk {
         text_c("SUNK", r.x + r.w / 2.0, by, ss, rgb(255, 120, 110));
+    } else if v.reload > 0 {
+        text_c(&format!("LOADS {}", v.reload), r.x + r.w / 2.0, by, ss * 0.9, rgb(255, 190, 90));
     } else if rt {
         let cd = v.kind.weapon().cooldown_ms() as f32;
         let remain = v.fire_ready.saturating_sub(srv_now) as f32;

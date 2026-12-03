@@ -84,6 +84,10 @@ pub struct Assets {
     pub tape_sea: RenderTarget,
     pub plates: RenderTarget,
     pub shaders: Shaders,
+    /// Square count the board art was painted for.
+    squares: i32,
+    /// Enemy classes listed on the status panel.
+    pub enemy: Vec<ShipKind>,
 }
 
 pub const NAVY: (u8, u8, u8) = (22, 32, 58);
@@ -127,8 +131,24 @@ fn paint_wood() -> RenderTarget {
 }
 
 impl Assets {
+    /// Repaints whatever depends on the match: the board legends and the enemy fleet panel.
+    /// Call at the start of a frame, before anything is queued for drawing.
+    pub fn sync(&mut self, enemy: &[ShipKind]) {
+        let squares = crate::world3d::board();
+        if squares != self.squares {
+            self.board = crate::paint::board(squares as usize);
+            self.squares = squares;
+        }
+        if enemy != self.enemy.as_slice() {
+            self.decal_r = crate::paint::decal_right(enemy);
+            self.enemy = enemy.to_vec();
+        }
+    }
+
     pub fn new() -> Self {
-        Assets { board: crate::paint::board(), decal_l: crate::paint::decal_left(), decal_r: crate::paint::decal_right(), face: crate::paint::face(), wood: paint_wood(), chart: crate::paint::chart(), tape: crate::paint::tape(crate::scheme::console_tape()), tape_sea: crate::paint::tape(crate::scheme::sea_tape()), plates: crate::paint::plates(), shaders: Shaders::new() }
+        let squares = crate::world3d::board();
+        let enemy = ShipKind::CLASSIC.to_vec();
+        Assets { squares, board: crate::paint::board(squares as usize), decal_l: crate::paint::decal_left(), decal_r: crate::paint::decal_right(&enemy), enemy, face: crate::paint::face(), wood: paint_wood(), chart: crate::paint::chart(), tape: crate::paint::tape(crate::scheme::console_tape()), tape_sea: crate::paint::tape(crate::scheme::sea_tape()), plates: crate::paint::plates(), shaders: Shaders::new() }
     }
 }
 
@@ -145,6 +165,8 @@ pub struct Telemetry {
     pub incoming: Option<f32>,
     /// Needles and bars, each 0..1: enemy hull, your hull, accuracy, readiness.
     pub gauges: [f32; 4],
+    /// Your fleet, for the rack beside the tray.
+    pub fleet: Vec<ShipKind>,
 }
 
 pub enum StripHit {
@@ -225,7 +247,7 @@ fn tex_quad(mb: &mut Mb, id: u32, tex: &Texture2D, p: [Vec3; 4], n: Vec3, uv0: V
 // ------------------------------------------------------------------ the scene
 
 /// Everything static-ish: room, case, lid, console, bins and trays. Call once per frame.
-pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>, sunk: [bool; 5], detail: bool, grid: bool, tel: &Telemetry) {
+pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>, sunk: &[bool], detail: bool, grid: bool, tel: &Telemetry) {
 
     crate::table::draw(mb, cam, a, t);
 
@@ -274,7 +296,7 @@ pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<us
 
     // ---- peg bins and the ship dock beside the tray
     draw_bins(mb);
-    draw_dock(mb);
+    draw_dock(mb, &tel.fleet);
 
     // ---- control console
     draw_console(mb, cam, a, t, lit_row, lit_col);
@@ -303,8 +325,8 @@ fn border_trim(mb: &mut Mb, cam: &Cam, fr: &Frame, mid: f32, top: f32, face: f32
         }
     }
     // indicator lamps on the margin: the aimed row and column light up
-    for i in 0..10 {
-        let m = i as f32 + 0.5;
+    for i in 0..crate::world3d::board() as usize {
+        let m = (i as f32 + 0.5) * crate::world3d::square();
         for (x, y, lit) in [(-0.9, m, lit_row == Some(i)), (10.9, m, lit_row == Some(i)), (m, -0.9, lit_col == Some(i)), (m, 10.9, lit_col == Some(i))] {
             let c = fr.point(x, y) + n * (face + 0.01);
             mb.lathe(c, n, &[(0.0, 0.085), (0.04, 0.085), (0.042, 0.06)], 10, &|_, _| rgb(120, 128, 146), 0.0);
@@ -545,6 +567,7 @@ fn pool(a: &Assets, cam: &Cam, fr: &Frame, lift: f32, t: f32, grid: bool, detail
         sea: false,
         grid,
         boards: [vec2(0.0, 0.0); 2],
+        squares: crate::world3d::board() as f32,
         time: t,
     };
     a.shaders.water_pool(&w, if detail { 40 } else { 22 }, &|x, y| {
@@ -562,10 +585,11 @@ fn pool(a: &Assets, cam: &Cam, fr: &Frame, lift: f32, t: f32, grid: bool, detail
 fn draw_relief(mb: &mut Mb, fr: &Frame, lift: f32) {
     let n = fr.n;
     let collar = rgb(104, 150, 160);
-    for cy in 0..10 {
-        for cx in 0..10 {
-            let c = fr.point(cx as f32 + 0.5, cy as f32 + 0.5) + n * (lift + 0.012);
-            open_ring(mb, c, n, &[(0.0, 0.185), (0.035, 0.172), (0.045, 0.148), (0.012, 0.128)], 12, collar);
+    let (squares, k) = (crate::world3d::board(), crate::world3d::square());
+    for cy in 0..squares {
+        for cx in 0..squares {
+            let c = fr.point((cx as f32 + 0.5) * k, (cy as f32 + 0.5) * k) + n * (lift + 0.012);
+            open_ring(mb, c, n, &[(0.0, 0.185 * k), (0.035, 0.172 * k), (0.045, 0.148 * k), (0.012, 0.128 * k)], 12, collar);
         }
     }
 }
@@ -644,7 +668,7 @@ fn draw_bins(mb: &mut Mb) {
     }
 }
 
-fn draw_dock(mb: &mut Mb) {
+fn draw_dock(mb: &mut Mb, fleet: &[ShipKind]) {
     let wall = shell(24, 34, 60);
     let floor = shell(8, 12, 24);
     let (x0, x1, z0, z1) = (6.9, 12.8, 5.0, 16.0);
@@ -652,11 +676,15 @@ fn draw_dock(mb: &mut Mb) {
     for (px, pz, hx, hz) in [((x0 + x1) * 0.5, z0, (x1 - x0) * 0.5, 0.1), ((x0 + x1) * 0.5, z1, (x1 - x0) * 0.5, 0.1), (x0, (z0 + z1) * 0.5, 0.1, (z1 - z0) * 0.5), (x1, (z0 + z1) * 0.5, 0.1, (z1 - z0) * 0.5)] {
         mb.cuboid(vec3(px, 0.72, pz), vec3(hx, 0.14, hz), wall);
     }
-    // the five plastic ships racked in their slots
-    for (i, kind) in ShipKind::ALL.iter().enumerate() {
-        let x = x0 + 0.35 + i as f32 * 1.12;
-        crate::world3d::draw_ship(mb, vec3(x, 0.64, z0 + 0.5), Coord::new(0, 0), *kind, Orient::V, 0, false, 0.0, i as f32, 1.0, true);
-        mb.cuboid(vec3(x + 0.5, 0.72, z0 + 3.2), vec3(0.02, 0.12, 2.8), wall);
+    // your plastic ships racked in their slots; big fleets are racked in two rows
+    let per_row = if fleet.len() > 6 { fleet.len().div_ceil(2) } else { fleet.len().max(5) };
+    let slot = 5.6 / per_row as f32;
+    let scale = (slot / 1.12).min(if fleet.len() > per_row { 0.8 } else { 1.0 });
+    for (i, kind) in fleet.iter().enumerate() {
+        let o = vec3(x0 + 0.35 + (i % per_row) as f32 * slot, 0.64, z0 + 0.5 + (i / per_row) as f32 * 5.4);
+        mb.warp = Some(Mat4::from_translation(o) * Mat4::from_scale(Vec3::splat(scale)) * Mat4::from_translation(-o));
+        crate::world3d::draw_ship(mb, o, Coord::new(0, 0), *kind, Orient::V, 0, false, 0.0, i as f32, 1.0, true);
+        mb.warp = None;
     }
 }
 
@@ -733,7 +761,7 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
     }
 }
 
-fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: [bool; 5], cam: &Cam, detail: bool, grid: bool, lit_row: Option<usize>, lit_col: Option<usize>) {
+fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: &[bool], cam: &Cam, detail: bool, grid: bool, lit_row: Option<usize>, lit_col: Option<usize>) {
     let h = lid_hinge();
     let up = lid_up();
     let n = vec3(0.0, LID_TILT.sin(), LID_TILT.cos());
@@ -786,15 +814,14 @@ fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: [bool; 5], cam: &Cam, detail:
     tex_quad(mb, 4, &a.decal_l.texture, dl, n, vec2(0.0, 0.0), vec2(1.0, 1.0));
     let dr = [lp(6.4, 13.0, 0.03), lp(12.6, 13.0, 0.03), lp(12.6, 1.0, 0.03), lp(6.4, 1.0, 0.03)];
     tex_quad(mb, 5, &a.decal_r.texture, dr, n, vec2(0.0, 0.0), vec2(1.0, 1.0));
-    // sunk-ship lamps on the right decal: ship i has row centre y = 420 + 120 i, slots at x = 380 + 46 k
+    // sunk-ship lamps on the right panel, beside each class in the enemy fleet
     let (cr, cu) = cam.axes();
-    let lens = [5usize, 4, 3, 3, 2];
-    for i in 0..5 {
-        for k in 0..lens[i] {
-            let px = 380.0 + k as f32 * 46.0;
-            let py = 424.0 + i as f32 * 120.0;
+    let count = a.enemy.len();
+    for (i, kind) in a.enemy.iter().enumerate() {
+        for k in 0..kind.len() as usize {
+            let (px, py) = crate::paint::fleet_lamp(count, i, k);
             let pos = lp(6.4 + px / 100.0, 13.0 - py / 100.0, 0.08);
-            let on = sunk[i];
+            let on = sunk.get(i).copied().unwrap_or(false);
             let col = if on { rgb(255, 60, 40) } else { rgb(70, 18, 16) };
             mb.lathe(pos, n, &[(0.0, 0.14), (0.05, 0.14), (0.09, 0.1)], 12, &|_, _| col, if on { 0.8 } else { 0.0 });
             if on {
@@ -849,7 +876,8 @@ fn instruments(mb: &mut Mb, cam: &Cam, t: f32, tel: &Telemetry) {
         mb.puff(p + n * 0.05, cr, cu, size * 3.2 * glow, Color::new(col.r, col.g, col.b, 0.5 * glow));
     };
     // the scope covers the enemy board: each shot sits where it landed
-    let spot = |c: Coord| ((c.x as f32 - 4.5) / 5.0 * r * 0.7, (c.y as f32 - 4.5) / 5.0 * r * 0.7);
+    let half = crate::world3d::board() as f32 * 0.5;
+    let spot = |c: Coord| ((c.x as f32 + 0.5 - half) / half * r * 0.7, (c.y as f32 + 0.5 - half) / half * r * 0.7);
     for &(c, hit) in &tel.shots {
         let (dx, dy) = spot(c);
         if hit {
@@ -911,7 +939,7 @@ fn instruments(mb: &mut Mb, cam: &Cam, t: f32, tel: &Telemetry) {
 
     // ---- one lamp per hit
     let found = tel.shots.iter().filter(|(_, hit)| *hit).count();
-    let total = if found >= 17 { 18 } else { found };
+    let total = found;
     for k in 0..total.min(18) {
         let (x, y) = (95.0 + (k % 6) as f32 * 86.0, 978.0 + (k / 6) as f32 * 46.0);
         let p = at(x, y, 0.05);

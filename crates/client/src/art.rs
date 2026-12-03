@@ -26,10 +26,10 @@ pub fn draw_ship(kind: ShipKind, o: Vec2, cell: f32, orient: Orient, t: f32, dam
     let len = cell * n;
     let w = cell * match kind {
         ShipKind::Carrier => 0.86,
-        ShipKind::Battleship => 0.80,
+        ShipKind::Battleship | ShipKind::Dreadnought => 0.80,
         ShipKind::Cruiser => 0.70,
         ShipKind::Submarine => 0.62,
-        ShipKind::Destroyer => 0.60,
+        ShipKind::Destroyer | ShipKind::Patrol => 0.60,
     };
     let half = cell / 2.0;
     let bob = if sunk { 0.0 } else { (t * 1.6 + o.x * 0.05 + o.y * 0.03).sin() * cell * 0.02 };
@@ -94,7 +94,7 @@ pub fn draw_ship(kind: ShipKind, o: Vec2, cell: f32, orient: Orient, t: f32, dam
             .collect();
         let deck_col = match kind {
             ShipKind::Carrier => col(124, 134, 142),
-            ShipKind::Battleship => col(138, 146, 152),
+            ShipKind::Battleship | ShipKind::Dreadnought => col(138, 146, 152),
             _ => col(150, 158, 164),
         };
         fan(&deck, deck_col);
@@ -120,7 +120,7 @@ pub fn draw_ship(kind: ShipKind, o: Vec2, cell: f32, orient: Orient, t: f32, dam
                 boxy(len * 0.60, -w * 0.46, cell * 0.55, w * 0.26, col(86, 92, 100));
                 boxy(len * 0.62, -w * 0.43, cell * 0.2, w * 0.2, col(190, 70, 60));
             }
-            ShipKind::Battleship => {
+            ShipKind::Battleship | ShipKind::Dreadnought => {
                 turret(len * 0.24, cell * 0.2, 0.5);
                 turret(len * 0.76, cell * 0.2, 0.5);
                 boxy(len * 0.42, -w * 0.22, cell * 0.6, w * 0.44, col(96, 104, 114));
@@ -131,7 +131,7 @@ pub fn draw_ship(kind: ShipKind, o: Vec2, cell: f32, orient: Orient, t: f32, dam
                 boxy(len * 0.34, -w * 0.22, cell * 0.55, w * 0.44, col(96, 104, 114));
                 boxy(len * 0.12, -w * 0.14, cell * 0.2, w * 0.28, col(60, 66, 74));
             }
-            ShipKind::Destroyer => {
+            ShipKind::Destroyer | ShipKind::Patrol => {
                 turret(len * 0.74, cell * 0.15, 0.4);
                 boxy(len * 0.28, -w * 0.2, cell * 0.45, w * 0.4, col(96, 104, 114));
             }

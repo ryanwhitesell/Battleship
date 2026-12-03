@@ -93,66 +93,6 @@ fn to_wav(samples: &[f32]) -> Vec<u8> {
     v
 }
 
-/// 16-bar 6/8 loop in A minor / C major. Bass + arpeggio + wandering melody.
-fn music() -> Vec<u8> {
-    let eighth = 0.19f32;
-    // (root midi, minor?)
-    let prog: [(f32, bool); 16] = [
-        (57.0, true),
-        (57.0, true),
-        (53.0, false),
-        (52.0, true),
-        (57.0, true),
-        (55.0, false),
-        (53.0, false),
-        (52.0, true),
-        (48.0, false),
-        (55.0, false),
-        (57.0, true),
-        (53.0, false),
-        (50.0, true),
-        (57.0, true),
-        (52.0, true),
-        (57.0, true),
-    ];
-    let scale = [0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0]; // A natural minor from A
-    let patterns: [&[(usize, usize)]; 4] = [
-        &[(0, 3), (3, 3)],
-        &[(0, 2), (2, 1), (3, 3)],
-        &[(0, 1), (1, 1), (2, 1), (3, 3)],
-        &[(0, 3), (3, 2), (5, 1)],
-    ];
-    let mut buf: Vec<f32> = vec![];
-    let mut rng = Lcg(77);
-    let mut deg: i32 = 7; // index into two octaves of scale
-    for (bar, &(root, minor)) in prog.iter().enumerate() {
-        let t0 = bar as f32 * 6.0 * eighth;
-        let third = if minor { 3.0 } else { 4.0 };
-        // bass: root on 1, fifth on 4
-        note(&mut buf, t0, eighth * 2.6, midi(root - 12.0), 0.22, Wave::Tri, 0.01, 1.5);
-        note(&mut buf, t0 + 3.0 * eighth, eighth * 2.6, midi(root - 12.0 + 7.0), 0.18, Wave::Tri, 0.01, 1.5);
-        // arpeggio
-        let tones = [root + 12.0, root + 12.0 + third, root + 12.0 + 7.0];
-        for i in 0..6 {
-            let f = midi(tones[[0, 1, 2, 1, 2, 1][i]]);
-            note(&mut buf, t0 + i as f32 * eighth, eighth * 0.9, f, 0.075, Wave::Square, 0.004, 9.0);
-        }
-        // melody
-        let pat = patterns[(bar * 7 + 3) % 4];
-        for (k, &(s, l)) in pat.iter().enumerate() {
-            let step = (rng.next() % 5) as i32 - 2;
-            deg = if k == 0 { (deg + step).clamp(2, 11) } else { (deg + step.signum() * (1 + (rng.next() % 2) as i32)).clamp(2, 11) };
-            let oct = (deg / 7) as f32 * 12.0;
-            let m = 57.0 + 12.0 + scale[(deg % 7) as usize] + oct;
-            let f = midi(m);
-            let dur = l as f32 * eighth;
-            note(&mut buf, t0 + s as f32 * eighth, dur, f, 0.12, Wave::Sine, 0.02, 1.2);
-            note(&mut buf, t0 + s as f32 * eighth, dur, f * 2.0, 0.03, Wave::Sine, 0.02, 2.0);
-        }
-    }
-    to_wav(&buf)
-}
-
 fn sweep(buf: &mut Vec<f32>, secs: f32, f0: f32, f1: f32, amp: f32, tremolo: f32) {
     let n = (secs * SR) as usize;
     let mut ph = 0.0;
@@ -239,16 +179,14 @@ fn synth(sfx: Sfx) -> Vec<f32> {
 
 pub struct Audio {
     sounds: HashMap<Sfx, Sound>,
-    music: Option<Sound>,
     pub enabled: bool,
-    music_playing: bool,
     started: bool,
-    loader: Option<Coroutine<(Vec<(Sfx, Sound)>, Option<Sound>)>>,
+    loader: Option<Coroutine<Vec<(Sfx, Sound)>>>,
 }
 
 impl Audio {
     pub fn new(enabled: bool) -> Self {
-        Self { sounds: HashMap::new(), music: None, enabled, music_playing: false, started: false, loader: None }
+        Self { sounds: HashMap::new(), enabled, started: false, loader: None }
     }
 
     /// Call after the first user gesture (browsers gate audio on it). Decoding
@@ -276,19 +214,16 @@ impl Audio {
                     out.push((sfx, s));
                 }
             }
-            let music = load_sound_from_bytes(&music()).await.ok();
-            (out, music)
+            out
         }));
     }
 
-    /// Call every frame: picks up finished loads and starts the music.
+    /// Call every frame: picks up finished loads.
     pub fn pump(&mut self) {
         let done = self.loader.as_ref().map(|c| c.is_done()).unwrap_or(false);
         if done {
-            if let Some((sfx, music)) = self.loader.take().and_then(|c| c.retrieve()) {
+            if let Some(sfx) = self.loader.take().and_then(|c| c.retrieve()) {
                 self.sounds.extend(sfx);
-                self.music = music;
-                self.sync_music();
             }
         }
     }
@@ -309,17 +244,5 @@ impl Audio {
 
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
-        self.sync_music();
-    }
-
-    fn sync_music(&mut self) {
-        let Some(m) = &self.music else { return };
-        if self.enabled && !self.music_playing {
-            play_sound(m, PlaySoundParams { looped: true, volume: 0.45 });
-            self.music_playing = true;
-        } else if !self.enabled && self.music_playing {
-            stop_sound(m);
-            self.music_playing = false;
-        }
     }
 }

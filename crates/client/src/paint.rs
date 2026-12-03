@@ -4,6 +4,7 @@
 //! so the same drawing code produces crisp textures at whatever pixel size we choose.
 
 use crate::console::{strip, NAVY};
+use battleship_core::ShipKind;
 use crate::scheme::Tape;
 use crate::world3d::{mix, rgb};
 use crate::scheme::shell;
@@ -164,8 +165,8 @@ fn navy() -> Color {
 // ------------------------------------------------------------------ the peg board
 
 /// 12x12 cells of art covering cell coordinates -1..11. Holes at 150 + 100 i.
-pub fn board() -> RenderTarget {
-    paint_k(1200.0, 1200.0, 1.7, |p| {
+pub fn board(squares: usize) -> RenderTarget {
+    paint_k(1200.0, 1200.0, 1.7, move |p| {
         let navy = navy();
         p.rect(0.0, 0.0, 1200.0, 1200.0, navy);
         p.brushed(0.0, 0.0, 1200.0, 1200.0, 900, false);
@@ -200,18 +201,20 @@ pub fn board() -> RenderTarget {
             p.arc(x, y + 2.0, 15.0, 0.25, PI - 0.25, 3.2, gilt);
         }
         // legends on engraved plates
-        for i in 0..10 {
-            let c = 150.0 + i as f32 * 100.0;
-            p.plate(c - 30.0, 26.0, 60.0, 50.0, 8.0);
-            p.plate(26.0, c - 30.0, 50.0, 60.0, 8.0);
-            p.text(&(i + 1).to_string(), c, 51.0, 44.0, ink);
-            p.text(&((b'A' + i as u8) as char).to_string(), 51.0, c, 44.0, ink);
+        let step = 1000.0 / squares as f32;
+        let fit = (step / 100.0).min(1.0);
+        for i in 0..squares {
+            let c = 100.0 + (i as f32 + 0.5) * step;
+            p.plate(c - 30.0 * fit, 26.0, 60.0 * fit, 50.0, 8.0 * fit);
+            p.plate(26.0, c - 30.0 * fit, 50.0, 60.0 * fit, 8.0 * fit);
+            p.text(&(i + 1).to_string(), c, 51.0, 44.0 * fit, ink);
+            p.text(&((b'A' + i as u8) as char).to_string(), 51.0, c, 44.0 * fit, ink);
             // opposite edges: smaller, dimmer
-            p.text(&(i + 1).to_string(), c, 1130.0, 28.0, mix(ink, navy, 0.45));
-            p.text(&((b'A' + i as u8) as char).to_string(), 1130.0, c, 28.0, mix(ink, navy, 0.45));
+            p.text(&(i + 1).to_string(), c, 1130.0, 28.0 * fit, mix(ink, navy, 0.45));
+            p.text(&((b'A' + i as u8) as char).to_string(), 1130.0, c, 28.0 * fit, mix(ink, navy, 0.45));
         }
         p.text("FLEET ACTION GRID", 380.0, 1166.0, 22.0, mix(ink, navy, 0.4));
-        p.text("MODEL 4410 - 100 SECTORS", 820.0, 1166.0, 22.0, mix(ink, navy, 0.4));
+        p.text(&format!("MODEL 4410 - {} SECTORS", squares * squares), 820.0, 1166.0, 22.0, mix(ink, navy, 0.4));
         p.rect(560.0, 1154.0, 80.0, 2.0, mix(ink, navy, 0.6));
         // ruler ticks around the panel
         for i in 0..=100 {
@@ -472,8 +475,23 @@ pub fn decal_left() -> RenderTarget {
 
 // ------------------------------------------------------------------ right lid decal
 
-pub fn decal_right() -> RenderTarget {
-    paint_k(620.0, 1200.0, 1.7, |p| {
+/// Vertical pitch of the fleet rows on the status panel.
+fn fleet_pitch(count: usize) -> f32 {
+    (590.0 / count.max(1) as f32).min(118.0)
+}
+
+fn fleet_row(count: usize, i: usize) -> f32 {
+    444.0 + i as f32 * fleet_pitch(count)
+}
+
+/// Artwork position of lamp `k` of fleet row `i`.
+pub fn fleet_lamp(count: usize, i: usize, k: usize) -> (f32, f32) {
+    (366.0 + k as f32 * 38.0, fleet_row(count, i) + 2.0)
+}
+
+pub fn decal_right(fleet: &[ShipKind]) -> RenderTarget {
+    let fleet = fleet.to_vec();
+    paint_k(620.0, 1200.0, 1.7, move |p| {
         panel_base(p, 620.0, 1200.0, 2200);
         let ink = rgb(240, 214, 140);
         // keypad housing
@@ -496,56 +514,33 @@ pub fn decal_right() -> RenderTarget {
         // fleet status
         p.plate(150.0, 360.0, 320.0, 36.0, 8.0);
         p.text("FLEET STATUS", 310.0, 379.0, 24.0, ink);
-        let names = ["CARRIER", "BATTLESHIP", "CRUISER", "SUBMARINE", "DESTROYER"];
-        let lens = [5usize, 4, 3, 3, 2];
-        for i in 0..5 {
-            let y = 456.0 + i as f32 * 118.0 - 12.0;
-            p.rrect(32.0, y - 48.0, 556.0, 96.0, 16.0, shell(2, 4, 10));
-            p.rrect(37.0, y - 43.0, 546.0, 86.0, 13.0, shell(24, 34, 58));
-            p.bevel(44.0, y - 38.0, 532.0, 76.0, 1.5, Color::new(1.0, 1.0, 1.0, 0.1), Color::new(0.0, 0.0, 0.0, 0.35));
-            p.rivet(50.0, y - 34.0, 3.5);
-            p.rivet(570.0, y - 34.0, 3.5);
-            p.rivet(50.0, y + 34.0, 3.5);
-            p.rivet(570.0, y + 34.0, 3.5);
-            p.text(names[i], 156.0, y - 28.0, 18.0, ink);
-            p.text(&format!("{} CELLS", lens[i]), 156.0, y + 33.0, 13.0, rgb(150, 144, 118));
-            // plastic ship silhouette with detail
-            let l = lens[i] as f32;
-            let sx = 62.0;
-            let sw = 34.0 + l * 22.0;
-            let hy = y + 6.0;
-            // hull
-            p.tri([(sx + sw, hy - 8.0), (sx + sw + 22.0, hy - 8.0), (sx + sw, hy + 12.0)], rgb(150, 156, 166));
-            p.rect(sx, hy - 8.0, sw, 20.0, rgb(176, 182, 192));
-            p.rect(sx, hy - 8.0, sw, 5.0, rgb(214, 218, 226));
-            p.rect(sx, hy + 6.0, sw, 6.0, rgb(116, 122, 134));
-            p.rect(sx, hy + 2.0, sw, 2.0, rgb(170, 40, 36));
-            p.rrect(sx - 6.0, hy - 6.0, 12.0, 18.0, 4.0, rgb(150, 156, 166));
-            // deck structures
-            p.rect(sx + sw * 0.28, hy - 18.0, sw * 0.34, 11.0, rgb(160, 166, 176));
-            p.rect(sx + sw * 0.34, hy - 26.0, sw * 0.16, 9.0, rgb(138, 144, 154));
-            p.line(sx + sw * 0.42, hy - 26.0, sx + sw * 0.42, hy - 38.0, 1.8, rgb(130, 136, 146));
-            p.line(sx + sw * 0.36, hy - 33.0, sx + sw * 0.5, hy - 33.0, 1.4, rgb(130, 136, 146));
-            p.rect(sx + sw * 0.08, hy - 13.0, sw * 0.12, 5.0, rgb(130, 136, 146));
-            p.line(sx + sw * 0.14, hy - 12.0, sx + sw * 0.28, hy - 14.0, 2.0, rgb(100, 106, 116));
-            p.rect(sx + sw * 0.72, hy - 13.0, sw * 0.12, 5.0, rgb(130, 136, 146));
-            p.line(sx + sw * 0.78, hy - 12.0, sx + sw * 0.9, hy - 14.0, 2.0, rgb(100, 106, 116));
-            for k in 0..(lens[i] * 2) {
-                p.circ(sx + 10.0 + k as f32 * (sw - 20.0) / (lens[i] * 2) as f32, hy + 3.0, 1.8, shell(40, 46, 60));
+        let count = fleet.len();
+        let tall = fleet_pitch(count) * 0.84;
+        let k = (tall / 96.0).min(1.0);
+        for (i, kind) in fleet.iter().enumerate() {
+            let y = fleet_row(count, i);
+            let len = kind.len() as usize;
+            p.rrect(32.0, y - tall * 0.5, 556.0, tall, 14.0 * k, shell(2, 4, 10));
+            p.rrect(37.0, y - tall * 0.5 + 4.0, 546.0, tall - 8.0, 11.0 * k, shell(24, 34, 58));
+            p.text(&kind.name().to_uppercase(), 176.0, y - tall * 0.5 + 14.0 + 6.0 * k, (20.0 * k).max(14.0), ink);
+            // plastic silhouette under the name, where there is room for it
+            if tall > 60.0 {
+                let sx = 66.0;
+                let sw = 30.0 + len as f32 * 24.0;
+                let hy = y + 14.0 * k;
+                p.tri([(sx + sw, hy - 7.0), (sx + sw + 20.0, hy - 7.0), (sx + sw, hy + 10.0)], rgb(150, 156, 166));
+                p.rect(sx, hy - 7.0, sw, 17.0, rgb(176, 182, 192));
+                p.rect(sx, hy - 7.0, sw, 4.0, rgb(214, 218, 226));
+                p.rect(sx, hy + 2.0, sw, 2.0, rgb(170, 40, 36));
+                p.rect(sx + sw * 0.3, hy - 16.0, sw * 0.32, 10.0, rgb(160, 166, 176));
+                p.rect(sx + sw * 0.4, hy - 23.0, sw * 0.12, 8.0, rgb(138, 144, 154));
             }
-            // waterline ripple
-            p.arc(sx + sw * 0.5, hy + 20.0, sw * 0.55, PI * 1.15, PI * 1.85, 1.6, Color::new(0.4, 0.7, 0.9, 0.5));
-            // lamp slots, numbered
-            for k in 0..5 {
-                let x = 372.0 + k as f32 * 44.0;
-                let has = k < lens[i];
-                p.circ(x, y + 2.0, 18.0, shell(2, 4, 10));
-                p.ring(x, y + 2.0, 18.0, 2.0, rgb(86, 92, 108));
-                p.circ(x, y + 2.0, 14.0, if has { rgb(74, 18, 16) } else { shell(24, 26, 34) });
-                if has {
-                    p.circ(x - 4.0, y - 2.0, 3.5, Color::new(1.0, 0.7, 0.6, 0.35));
-                    p.text(&(k + 1).to_string(), x, y + 33.0, 12.0, rgb(150, 144, 118));
-                }
+            for n in 0..len {
+                let (x, ly) = fleet_lamp(count, i, n);
+                let r = (17.0f32).min(tall * 0.36);
+                p.circ(x, ly, r, shell(2, 4, 10));
+                p.ring(x, ly, r, 2.0, rgb(86, 92, 108));
+                p.circ(x, ly, r * 0.76, rgb(74, 18, 16));
             }
         }
         // speaker grille in a bezel
