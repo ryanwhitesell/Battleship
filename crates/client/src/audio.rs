@@ -1,11 +1,13 @@
 //! All audio is synthesised at start-up: no asset files to ship, load or license.
-//! A sea-shanty-flavoured chiptune loop plus a handful of effects.
+//! Sounds are built from filtered noise and soft tones, then given a short room tail.
 
-use macroquad::audio::{load_sound_from_bytes, play_sound, stop_sound, PlaySoundParams, Sound};
+use macroquad::audio::{load_sound_from_bytes, play_sound, PlaySoundParams, Sound};
 use macroquad::experimental::coroutines::{start_coroutine, Coroutine};
+use macroquad::window::next_frame;
+use macroquad::rand::gen_range;
 use std::collections::HashMap;
 
-const SR: f32 = 22_050.0;
+const SR: f32 = 32_000.0;
 const TAU: f32 = std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -18,57 +20,245 @@ pub enum Sfx {
     Peg,
     Sink,
     Ready,
+    Sonar,
     Win,
     Lose,
 }
 
-#[derive(Clone, Copy)]
-enum Wave {
-    Sine,
-    Tri,
-    Square,
+const ALL: [Sfx; 11] = [Sfx::Tap, Sfx::Peg, Sfx::Launch, Sfx::Whistle, Sfx::Boom, Sfx::Splash, Sfx::Sink, Sfx::Ready, Sfx::Sonar, Sfx::Win, Sfx::Lose];
+
+/// How many different takes of a sound are made, so repeats don't sound stamped out.
+fn takes(s: Sfx) -> u32 {
+    match s {
+        Sfx::Boom | Sfx::Splash => 3,
+        Sfx::Launch => 2,
+        _ => 1,
+    }
 }
 
-fn osc(w: Wave, phase: f32) -> f32 {
-    match w {
-        Wave::Sine => (phase * TAU).sin(),
-        Wave::Tri => 4.0 * (phase.fract() - 0.5).abs() - 1.0,
-        Wave::Square => {
-            if phase.fract() < 0.5 {
-                0.55
-            } else {
-                -0.55
+struct Noise(u32);
+impl Noise {
+    /// -1..1
+    fn f(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((self.0 >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0
+    }
+    /// 0..1
+    fn u(&mut self) -> f32 {
+        self.f() * 0.5 + 0.5
+    }
+}
+
+fn buffer(secs: f32) -> Vec<f32> {
+    vec![0.0; (secs * SR) as usize]
+}
+
+/// Adds a sine whose pitch glides from `f0` to `f1`, with a soft attack and exponential decay.
+#[allow(clippy::too_many_arguments)]
+fn tone(b: &mut [f32], start: f32, dur: f32, f0: f32, f1: f32, amp: f32, attack: f32, decay: f32) {
+    let first = (start * SR) as usize;
+    let n = (dur * SR) as usize;
+    let mut phase = 0.0f32;
+    for i in 0..n {
+        let Some(slot) = b.get_mut(first + i) else { break };
+        let t = i as f32 / SR;
+        let x = i as f32 / n as f32;
+        phase += f0 * (f1 / f0).powf(x) / SR;
+        let env = (t / attack.max(0.0005)).min(1.0) * (-decay * t).exp() * ((dur - t) / 0.04).clamp(0.0, 1.0);
+        *slot += (phase * TAU).sin() * amp * env;
+    }
+}
+
+/// Adds noise through a two-pole low-pass whose cutoff glides from `c0` to `c1` Hz.
+#[allow(clippy::too_many_arguments)]
+fn rumble(b: &mut [f32], start: f32, dur: f32, c0: f32, c1: f32, amp: f32, attack: f32, decay: f32, seed: u32) {
+    let first = (start * SR) as usize;
+    let n = (dur * SR) as usize;
+    let mut r = Noise(seed);
+    let (mut a, mut c) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let Some(slot) = b.get_mut(first + i) else { break };
+        let t = i as f32 / SR;
+        let cut = c0 * (c1 / c0).powf(i as f32 / n as f32);
+        let k = 1.0 - (-TAU * cut / SR).exp();
+        a += (r.f() - a) * k;
+        c += (a - c) * k;
+        // make up the level the filter takes away at low cutoffs
+        let gain = (4000.0 / cut).sqrt().clamp(1.0, 6.0);
+        let env = (t / attack.max(0.0005)).min(1.0) * (-decay * t).exp() * ((dur - t) / 0.05).clamp(0.0, 1.0);
+        *slot += c * gain * amp * env;
+    }
+}
+
+/// A small room: four damped echoes feeding back, mixed under the dry sound.
+fn room(b: &mut [f32], wet: f32, feedback: f32) {
+    let dry = b.to_vec();
+    let mut sum = vec![0.0f32; b.len()];
+    for ms in [29.7f32, 37.1, 41.9, 53.3] {
+        let d = (ms * 0.001 * SR) as usize;
+        let mut line = vec![0.0f32; b.len()];
+        let mut damp = 0.0f32;
+        for i in 0..b.len() {
+            let back = if i >= d { line[i - d] } else { 0.0 };
+            damp += (back - damp) * 0.45;
+            line[i] = dry[i] + damp * feedback;
+            if i >= d {
+                sum[i] += line[i - d] * 0.25;
             }
         }
     }
-}
-
-struct Lcg(u32);
-impl Lcg {
-    fn next(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0 >> 8
-    }
-    fn f(&mut self) -> f32 {
-        (self.next() & 0xFFFF) as f32 / 32768.0 - 1.0
+    for (s, w) in b.iter_mut().zip(sum) {
+        *s += w * wet;
     }
 }
 
-fn midi(n: f32) -> f32 {
-    440.0 * 2f32.powf((n - 69.0) / 12.0)
+/// Rounds off peaks and scales the loudest sample to `peak`, with the very ends faded.
+fn finish(b: &mut [f32], peak: f32) {
+    let top = b.iter().fold(0.001f32, |m, s| m.max(s.abs()));
+    let n = b.len();
+    let fade = (SR * 0.03) as usize;
+    for (i, s) in b.iter_mut().enumerate() {
+        let x = *s / top;
+        let soft = (x * 1.25).tanh() / 1.25f32.tanh();
+        let edge = ((n - i) as f32 / fade as f32).min(1.0);
+        *s = soft * peak * edge;
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn note(buf: &mut Vec<f32>, start: f32, dur: f32, freq: f32, amp: f32, w: Wave, attack: f32, decay: f32) {
-    let n0 = (start * SR) as usize;
-    let n = (dur * SR) as usize;
-    if buf.len() < n0 + n {
-        buf.resize(n0 + n, 0.0);
-    }
-    for i in 0..n {
-        let t = i as f32 / SR;
-        let env = (t / attack.max(0.001)).min(1.0) * (-decay * t).exp() * ((dur - t) / 0.03).clamp(0.0, 1.0);
-        buf[n0 + i] += osc(w, freq * t) * amp * env;
+fn synth(sfx: Sfx, take: u32) -> Vec<f32> {
+    let seed = 977 * (take + 1) + sfx as u32 * 131;
+    let mut r = Noise(seed ^ 0x5A5A);
+    match sfx {
+        Sfx::Tap => {
+            let mut b = buffer(0.09);
+            tone(&mut b, 0.0, 0.08, 520.0, 440.0, 1.0, 0.005, 55.0);
+            finish(&mut b, 0.16);
+            b
+        }
+        Sfx::Peg => {
+            let mut b = buffer(0.12);
+            tone(&mut b, 0.0, 0.1, 330.0, 280.0, 1.0, 0.002, 55.0);
+            tone(&mut b, 0.0, 0.06, 780.0, 720.0, 0.35, 0.001, 90.0);
+            rumble(&mut b, 0.0, 0.04, 2200.0, 900.0, 0.25, 0.001, 90.0, seed);
+            finish(&mut b, 0.22);
+            b
+        }
+        Sfx::Launch => {
+            // a heavy naval gun heard from the deck: thump, muffled blast and a roll of air
+            let mut b = buffer(1.3);
+            let pitch = 1.0 + take as f32 * 0.08;
+            tone(&mut b, 0.0, 0.7, 105.0 * pitch, 38.0, 1.0, 0.004, 6.5);
+            rumble(&mut b, 0.0, 0.25, 2600.0, 400.0, 0.5, 0.002, 18.0, seed);
+            rumble(&mut b, 0.01, 1.1, 520.0, 110.0, 0.45, 0.012, 4.2, seed + 1);
+            room(&mut b, 0.5, 0.72);
+            finish(&mut b, 0.62);
+            b
+        }
+        Sfx::Whistle => {
+            // not a cartoon whistle: air rushing past, swelling then dropping away
+            let mut b = buffer(1.35);
+            rumble(&mut b, 0.0, 1.35, 1900.0, 420.0, 0.6, 0.75, 0.6, seed);
+            tone(&mut b, 0.25, 1.05, 880.0, 360.0, 0.035, 0.5, 0.8);
+            finish(&mut b, 0.17);
+            b
+        }
+        Sfx::Boom => {
+            let mut b = buffer(2.9);
+            let size = 1.0 - take as f32 * 0.09;
+            // the crack, the body of the blast and the sub-bass punch under it
+            rumble(&mut b, 0.0, 0.14, 5200.0, 1200.0, 0.55, 0.001, 30.0, seed);
+            rumble(&mut b, 0.004, 1.5, 1300.0 * size, 90.0, 1.0, 0.006, 3.4, seed + 1);
+            tone(&mut b, 0.0, 1.4, 82.0 * size, 27.0, 1.1, 0.006, 2.9);
+            tone(&mut b, 0.02, 0.5, 150.0 * size, 52.0, 0.45, 0.004, 8.0);
+            // rolling afterburn, then a second muffled cook-off
+            rumble(&mut b, 0.12, 2.4, 330.0, 60.0, 0.5, 0.2, 1.7, seed + 2);
+            let echo = 0.22 + r.u() * 0.16;
+            rumble(&mut b, echo, 0.9, 700.0, 100.0, 0.42, 0.012, 5.0, seed + 3);
+            tone(&mut b, echo, 0.7, 66.0, 30.0, 0.45, 0.01, 4.5);
+            // wreckage spattering down
+            for k in 0..46 {
+                let at = 0.18 + r.u() * r.u() * 1.7;
+                let level = 0.16 * (1.0 - at / 2.2).max(0.0) * (0.35 + r.u());
+                let cut = 700.0 + r.u() * 2600.0;
+                rumble(&mut b, at, 0.018 + r.u() * 0.03, cut, cut * 0.6, level, 0.001, 70.0, seed + 40 + k);
+            }
+            room(&mut b, 0.62, 0.79);
+            finish(&mut b, 0.9);
+            b
+        }
+        Sfx::Splash => {
+            let mut b = buffer(1.8);
+            let pitch = 1.0 + (take as f32 - 1.0) * 0.12;
+            tone(&mut b, 0.0, 0.28, 170.0 * pitch, 62.0, 0.75, 0.006, 13.0);
+            rumble(&mut b, 0.0, 0.5, 2100.0 * pitch, 500.0, 0.6, 0.018, 7.0, seed);
+            // the column of water coming back down
+            rumble(&mut b, 0.22, 1.2, 3400.0, 900.0, 0.3, 0.2, 3.2, seed + 1);
+            for _ in 0..34 {
+                let at = 0.3 + r.u() * 1.0;
+                let f = 520.0 + r.u() * 1300.0;
+                tone(&mut b, at, 0.05, f, f * 1.5, 0.05 * (1.4 - at).max(0.15) * (0.4 + r.u()), 0.004, 70.0);
+            }
+            room(&mut b, 0.4, 0.68);
+            finish(&mut b, 0.52);
+            b
+        }
+        Sfx::Sink => {
+            // the hull groaning as she goes, with air bubbling out
+            let mut b = buffer(3.2);
+            tone(&mut b, 0.0, 2.4, 96.0, 44.0, 0.55, 0.35, 0.7);
+            tone(&mut b, 0.1, 2.2, 143.0, 63.0, 0.22, 0.5, 0.9);
+            tone(&mut b, 0.55, 1.2, 232.0, 168.0, 0.09, 0.3, 1.8);
+            rumble(&mut b, 0.0, 3.0, 420.0, 90.0, 0.35, 0.4, 0.8, seed);
+            for _ in 0..70 {
+                let at = 0.35 + r.u() * 2.4;
+                let f = 150.0 + r.u() * 420.0;
+                tone(&mut b, at, 0.07, f, f * 2.1, 0.12 * (1.0 - at / 3.2) * (0.3 + r.u()), 0.012, 36.0);
+            }
+            room(&mut b, 0.55, 0.76);
+            finish(&mut b, 0.55);
+            b
+        }
+        Sfx::Ready => {
+            let mut b = buffer(0.9);
+            for (at, f) in [(0.0, 523.25), (0.13, 783.99)] {
+                tone(&mut b, at, 0.65, f, f, 0.8, 0.025, 6.0);
+                tone(&mut b, at, 0.4, f * 2.0, f * 2.0, 0.12, 0.02, 10.0);
+            }
+            room(&mut b, 0.35, 0.7);
+            finish(&mut b, 0.17);
+            b
+        }
+        Sfx::Sonar => {
+            let mut b = buffer(2.2);
+            tone(&mut b, 0.0, 1.2, 1175.0, 1150.0, 1.0, 0.008, 4.2);
+            tone(&mut b, 0.55, 0.9, 1168.0, 1145.0, 0.28, 0.03, 5.0);
+            room(&mut b, 0.7, 0.8);
+            finish(&mut b, 0.27);
+            b
+        }
+        Sfx::Win => {
+            let mut b = buffer(2.4);
+            for (i, f) in [261.63, 329.63, 392.0, 523.25].iter().enumerate() {
+                let at = i as f32 * 0.17;
+                tone(&mut b, at, 1.6, *f, *f, 0.5, 0.035, 2.2);
+                tone(&mut b, at, 1.0, f * 2.0, f * 2.0, 0.1, 0.04, 4.0);
+                tone(&mut b, at, 1.4, f * 1.004, f * 1.004, 0.25, 0.06, 2.4);
+            }
+            room(&mut b, 0.5, 0.76);
+            finish(&mut b, 0.34);
+            b
+        }
+        Sfx::Lose => {
+            let mut b = buffer(2.8);
+            for (i, f) in [329.63, 293.66, 261.63, 220.0].iter().enumerate() {
+                let at = i as f32 * 0.34;
+                tone(&mut b, at, 1.3, *f, f * 0.985, 0.55, 0.06, 2.4);
+                tone(&mut b, at, 1.3, f * 0.5, f * 0.493, 0.3, 0.08, 2.2);
+            }
+            room(&mut b, 0.55, 0.76);
+            finish(&mut b, 0.3);
+            b
+        }
     }
 }
 
@@ -88,100 +278,16 @@ fn to_wav(samples: &[f32]) -> Vec<u8> {
     v.extend_from_slice(b"data");
     v.extend_from_slice(&(n * 2).to_le_bytes());
     for s in samples {
-        v.extend_from_slice(&((s.clamp(-1.0, 1.0) * 30_000.0) as i16).to_le_bytes());
+        v.extend_from_slice(&((s.clamp(-1.0, 1.0) * 31_000.0) as i16).to_le_bytes());
     }
     v
 }
 
-fn sweep(buf: &mut Vec<f32>, secs: f32, f0: f32, f1: f32, amp: f32, tremolo: f32) {
-    let n = (secs * SR) as usize;
-    let mut ph = 0.0;
-    for i in 0..n {
-        let t = i as f32 / n as f32;
-        let f = f0 + (f1 - f0) * t;
-        ph += f / SR;
-        let env = (t * 8.0).min(1.0) * (1.0 - t).powf(0.6);
-        let vib = 1.0 + tremolo * (t * secs * 40.0).sin();
-        buf.push((ph * TAU).sin() * amp * env * vib);
-    }
-}
-
-fn noise(buf: &mut Vec<f32>, secs: f32, amp: f32, decay: f32, lp: f32, seed: u32) {
-    let n = (secs * SR) as usize;
-    let mut r = Lcg(seed);
-    let mut y = 0.0;
-    for i in 0..n {
-        let t = i as f32 / SR;
-        y += (r.f() - y) * lp;
-        buf.push(y * amp * (-decay * t).exp());
-    }
-}
-
-fn mix(a: &mut Vec<f32>, b: &[f32]) {
-    if a.len() < b.len() {
-        a.resize(b.len(), 0.0);
-    }
-    for (i, s) in b.iter().enumerate() {
-        a[i] += s;
-    }
-}
-
-fn synth(sfx: Sfx) -> Vec<f32> {
-    let mut b = vec![];
-    match sfx {
-        Sfx::Tap => note(&mut b, 0.0, 0.06, 660.0, 0.35, Wave::Tri, 0.002, 30.0),
-        Sfx::Peg => {
-            note(&mut b, 0.0, 0.07, 520.0, 0.4, Wave::Tri, 0.001, 45.0);
-            note(&mut b, 0.0, 0.05, 1040.0, 0.15, Wave::Sine, 0.001, 60.0);
-        }
-        Sfx::Launch => {
-            noise(&mut b, 0.35, 0.8, 9.0, 0.35, 5);
-            let mut t = vec![];
-            sweep(&mut t, 0.3, 150.0, 55.0, 0.9, 0.0);
-            mix(&mut b, &t);
-        }
-        Sfx::Whistle => sweep(&mut b, 1.4, 1500.0, 520.0, 0.16, 0.04),
-        Sfx::Boom => {
-            noise(&mut b, 1.0, 1.0, 4.2, 0.28, 11);
-            let mut t = vec![];
-            sweep(&mut t, 0.9, 90.0, 28.0, 1.0, 0.0);
-            mix(&mut b, &t);
-        }
-        Sfx::Splash => {
-            noise(&mut b, 0.6, 0.7, 6.5, 0.7, 23);
-            let mut t = vec![];
-            noise(&mut t, 0.25, 0.25, 12.0, 0.15, 99);
-            mix(&mut b, &t);
-        }
-        Sfx::Sink => {
-            sweep(&mut b, 1.6, 420.0, 70.0, 0.4, 0.15);
-            let mut t = vec![];
-            noise(&mut t, 1.6, 0.35, 2.2, 0.1, 31);
-            mix(&mut b, &t);
-        }
-        Sfx::Ready => {
-            note(&mut b, 0.0, 0.18, midi(76.0), 0.3, Wave::Sine, 0.005, 6.0);
-            note(&mut b, 0.12, 0.3, midi(83.0), 0.3, Wave::Sine, 0.005, 5.0);
-        }
-        Sfx::Win => {
-            for (i, m) in [64.0, 68.0, 71.0, 76.0, 71.0, 76.0].iter().enumerate() {
-                note(&mut b, i as f32 * 0.14, 0.4, midi(*m), 0.25, Wave::Square, 0.005, 4.0);
-            }
-        }
-        Sfx::Lose => {
-            for (i, m) in [64.0, 62.0, 60.0, 57.0].iter().enumerate() {
-                note(&mut b, i as f32 * 0.28, 0.6, midi(*m), 0.28, Wave::Tri, 0.01, 2.5);
-            }
-        }
-    }
-    b
-}
-
 pub struct Audio {
-    sounds: HashMap<Sfx, Sound>,
+    sounds: HashMap<Sfx, Vec<Sound>>,
     pub enabled: bool,
     started: bool,
-    loader: Option<Coroutine<Vec<(Sfx, Sound)>>>,
+    loader: Option<Coroutine<Vec<(Sfx, Vec<Sound>)>>>,
 }
 
 impl Audio {
@@ -189,8 +295,8 @@ impl Audio {
         Self { sounds: HashMap::new(), enabled, started: false, loader: None }
     }
 
-    /// Call after the first user gesture (browsers gate audio on it). Decoding
-    /// runs on a coroutine so the game keeps rendering while it loads.
+    /// Call after the first user gesture (browsers gate audio on it). Sounds are made one a
+    /// frame on a coroutine so the game keeps rendering while they load.
     pub fn start_loading(&mut self) {
         if self.started {
             return;
@@ -198,21 +304,15 @@ impl Audio {
         self.started = true;
         self.loader = Some(start_coroutine(async {
             let mut out = vec![];
-            for sfx in [
-                Sfx::Tap,
-                Sfx::Launch,
-                Sfx::Whistle,
-                Sfx::Boom,
-                Sfx::Splash,
-                Sfx::Peg,
-                Sfx::Sink,
-                Sfx::Ready,
-                Sfx::Win,
-                Sfx::Lose,
-            ] {
-                if let Ok(s) = load_sound_from_bytes(&to_wav(&synth(sfx))).await {
-                    out.push((sfx, s));
+            for sfx in ALL {
+                let mut set = vec![];
+                for take in 0..takes(sfx) {
+                    if let Ok(s) = load_sound_from_bytes(&to_wav(&synth(sfx, take))).await {
+                        set.push(s);
+                    }
+                    next_frame().await;
                 }
+                out.push((sfx, set));
             }
             out
         }));
@@ -222,8 +322,8 @@ impl Audio {
     pub fn pump(&mut self) {
         let done = self.loader.as_ref().map(|c| c.is_done()).unwrap_or(false);
         if done {
-            if let Some(sfx) = self.loader.take().and_then(|c| c.retrieve()) {
-                self.sounds.extend(sfx);
+            if let Some(sets) = self.loader.take().and_then(|c| c.retrieve()) {
+                self.sounds.extend(sets);
             }
         }
     }
@@ -232,13 +332,9 @@ impl Audio {
         if !self.enabled {
             return;
         }
-        if let Some(s) = self.sounds.get(&sfx) {
-            let volume = match sfx {
-                Sfx::Whistle => 0.5,
-                Sfx::Boom | Sfx::Launch => 0.9,
-                _ => 0.7,
-            };
-            play_sound(s, PlaySoundParams { looped: false, volume });
+        if let Some(set) = self.sounds.get(&sfx).filter(|s| !s.is_empty()) {
+            let s = &set[gen_range(0, set.len() as i32) as usize % set.len()];
+            play_sound(s, PlaySoundParams { looped: false, volume: gen_range(0.86, 0.98) });
         }
     }
 

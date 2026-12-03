@@ -259,6 +259,13 @@ mod tests {
     }
 
     #[test]
+    fn small_craft_sizes() {
+        assert_eq!(ShipKind::Patrol.len(), 2);
+        assert_eq!(ShipKind::Tug.len(), 1);
+        assert!(RuleSet::for_mode(Mode::Kids).standard_fleet().contains(&ShipKind::Tug));
+    }
+
+    #[test]
     fn sonar_sees_only_what_is_still_afloat_nearby() {
         let mut f = line_fleet();
         assert_eq!(f.sonar(Coord::new(0, 9), 1).len(), 2);

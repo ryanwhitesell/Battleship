@@ -237,6 +237,8 @@ pub struct App {
     detail: bool,
     /// The console colours changed; repaint its textures at the start of the next frame.
     repaint: bool,
+    /// The font atlas has been filled; done once, on the first frame.
+    font_ready: bool,
     /// Smoothed needle positions: enemy hull, own hull, accuracy, readiness.
     gauges: [f32; 4],
     needle_speed: [f32; 4],
@@ -312,6 +314,7 @@ impl App {
             detail: net::store_get(net::KEY_DETAIL).map(|v| v != 0).unwrap_or(true),
             gauges: [0.0; 4],
             needle_speed: [0.0; 4],
+            font_ready: false,
             repaint: {
                 scheme::set_ship(net::store_get(net::KEY_SKIN).unwrap_or(0).max(0) as usize);
                 scheme::set(net::store_get(net::KEY_SCHEME).unwrap_or(0).max(0) as usize);
@@ -356,6 +359,9 @@ impl App {
         }
         if self.assets.is_none() {
             self.assets = Some(Assets::new());
+        }
+        if !std::mem::replace(&mut self.font_ready, true) {
+            warm_font();
         }
         let dt = get_frame_time().min(0.05);
         self.time = get_time();
@@ -444,7 +450,7 @@ impl App {
             }
             let k = ui_k();
             let size = 22.0 * k;
-            let d = measure_text(s, None, size as u16, 1.0);
+            let d = measure(s, size);
             let (w, h) = (d.width + 40.0 * k, 46.0 * k);
             let x = (screen_width() - w) / 2.0;
             let y = screen_height() - h - 24.0 * k - (1.0 - (age * 6.0).min(1.0)) * 20.0;
@@ -557,7 +563,7 @@ impl App {
             let bw = (w * 0.26).max(90.0);
             let mut small = (row_h * 0.22).clamp(10.0, 16.0 * k);
             let room = w - bw - 40.0 * k;
-            let wide = measure_text(desc, None, small as u16, 1.0).width;
+            let wide = measure(desc, small).width;
             if wide > room {
                 small *= room / wide;
             }
@@ -925,7 +931,7 @@ impl App {
                         m.banner = Some(("Enemy sonar sweep!".into(), now, rgb(255, 220, 120)));
                     }
                 }
-                self.audio.play(Sfx::Ready);
+                self.audio.play(Sfx::Sonar);
             }
             ServerMsg::RoomJoined { code, rules, .. } => {
                 world3d::set_board(rules.board as i32);
@@ -979,7 +985,6 @@ impl App {
                         m.ping_ready = 0;
                     }
                     if yours {
-                        m.banner = Some(("YOUR TURN".into(), now, rgb(120, 255, 160)));
                         self.audio.play(Sfx::Ready);
                     }
                 }
@@ -1662,7 +1667,7 @@ impl App {
                 }
                 let kind = m_.kinds[i];
                 let mut size = (r.h * 0.42).min(24.0 * k);
-                let wide = measure_text(kind.name(), None, size as u16, 1.0).width;
+                let wide = measure(kind.name(), size).width;
                 if wide > r.w * 0.9 {
                     size *= r.w * 0.9 / wide;
                 }
@@ -2225,15 +2230,16 @@ impl App {
                 leave = true;
             }
 
-            // ---- banner
+            // ---- event note: a small quiet line tucked under the top bar, out of the way of the boards
             if let Some((txt, t0, col)) = &m.banner {
                 let age = (time - t0) as f32;
-                if age < 2.6 {
-                    let a = if age < 0.15 { age / 0.15 } else { (1.0 - (age - 1.9) / 0.7).clamp(0.0, 1.0) };
-                    let size = (w * 0.06).clamp(30.0, 56.0 * k) * (1.0 + 0.15 * (1.0 - (age * 5.0).min(1.0)));
-                    let y = lay.top_h + (h - lay.top_h) * 0.07;
-                    text_c(txt, w / 2.0 + 2.0, y + 3.0, size, Color::new(0.0, 0.0, 0.0, 0.6 * a));
-                    text_c(txt, w / 2.0, y, size, alpha(*col, a));
+                if age < 2.4 {
+                    let a = (age / 0.3).min(1.0) * (1.0 - (age - 1.7) / 0.7).clamp(0.0, 1.0);
+                    let size = (15.0 * k).clamp(13.0, 22.0);
+                    let wide = measure(txt, size).width;
+                    let mid = lay.top_h + size * 1.15;
+                    fill_round(10.0, mid - size * 0.78, wide + 20.0, size * 1.56, size * 0.5, Color::new(0.0, 0.02, 0.06, 0.42 * a));
+                    text_l(txt, 20.0, mid, size, alpha(mix_to_white(*col), 0.82 * a));
                 }
             }
 
@@ -2560,7 +2566,7 @@ impl App {
                     let size = (row_h * 0.42).clamp(13.0, 20.0 * k);
                     let mid = row_y + row_h * if single { 0.74 } else { 0.5 };
                     if single {
-                        let wide = measure_text(&hint, None, size as u16, 1.0).width;
+                        let wide = measure(&hint, size).width;
                         fill_round(hud.x + hint_x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0, Color::new(0.0, 0.0, 0.0, 0.55));
                     }
                     text_l(&hint, hud.x + hint_x + if single { 11.0 } else { g * 2.0 }, mid, size, th.text);
@@ -2602,6 +2608,11 @@ impl App {
             self.leave_match();
         }
     }
+}
+
+/// Softens a message colour so event notes don't shout.
+fn mix_to_white(c: Color) -> Color {
+    world3d::mix(c, WHITE, 0.45)
 }
 
 fn ship_cells(kind: ShipKind, o: Coord, or: Orient) -> Vec<Coord> {
@@ -2700,7 +2711,7 @@ fn draw_card(r: Rect, v: &ShipView, th: &Theme, selected: bool, srv_now: u64, rt
     // the name leads: as large as the card allows
     let name = v.kind.name();
     let mut ns = (r.h * 0.42).min(28.0 * k).max(14.0);
-    let wide = measure_text(name, None, ns as u16, 1.0).width;
+    let wide = measure(name, ns).width;
     if wide > r.w * 0.93 {
         ns *= r.w * 0.93 / wide;
     }
@@ -2741,8 +2752,8 @@ fn wrap_text(s: &str, x: f32, y: f32, max_w: f32, size: f32, col: Color) {
     let mut yy = y;
     for word in s.split_whitespace() {
         let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if measure_text(&trial, None, size as u16, 1.0).width > max_w && !line.is_empty() {
-            draw_text(&line, x, yy, size, col);
+        if measure(&trial, size).width > max_w && !line.is_empty() {
+            label(&line, x, yy, size, col);
             yy += size * 1.25;
             line = word.to_string();
         } else {
@@ -2750,7 +2761,7 @@ fn wrap_text(s: &str, x: f32, y: f32, max_w: f32, size: f32, col: Color) {
         }
     }
     if !line.is_empty() {
-        draw_text(&line, x, yy, size, col);
+        label(&line, x, yy, size, col);
     }
 }
 

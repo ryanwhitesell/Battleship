@@ -1616,6 +1616,7 @@ fn look(kind: ShipKind) -> (Color, Color, Color) {
         ShipKind::Destroyer => (rgb(136, 148, 162), rgb(170, 150, 118), rgb(60, 160, 100)),
         ShipKind::Dreadnought => (rgb(88, 94, 108), rgb(138, 112, 84), rgb(210, 160, 50)),
         ShipKind::Patrol => (rgb(148, 158, 170), rgb(150, 140, 120), rgb(230, 120, 40)),
+        ShipKind::Tug => (rgb(176, 72, 38), rgb(150, 118, 84), rgb(244, 196, 44)),
     }
 }
 
@@ -1919,7 +1920,32 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
                 s.boat(len * 0.5, deck_y + 0.02, 0.24);
                 s.boat(len * 0.5, deck_y + 0.02, -0.24);
             }
-            ShipKind::Destroyer | ShipKind::Patrol => {
+            ShipKind::Patrol => {
+                // a nimble cutter: one forward gun, a low wheelhouse and a short mast
+                s.turret(len * 0.76, deck_y, 0.0, 0.1, 1.0, 1, 0.22, grey);
+                s.block_win(len * 0.42, deck_y + 0.08, 0.0, 0.2, 0.08, 0.11, grey);
+                s.block(len * 0.42, deck_y + 0.17, 0.0, 0.22, 0.012, 0.13, accent);
+                s.mast(len * 0.36, deck_y + 0.18, 0.0, 0.26, true);
+                s.aa(len * 0.16, deck_y, 0.0, -1.0);
+                s.boat(len * 0.55, deck_y + 0.02, 0.19);
+            }
+            ShipKind::Tug => {
+                // stubby and busy: tall wheelhouse, fat funnel, tyre fenders and a towing post
+                s.block_win(0.58, deck_y + 0.09, 0.0, 0.14, 0.09, 0.13, rgb(232, 230, 220));
+                s.block_win(0.6, deck_y + 0.24, 0.0, 0.1, 0.06, 0.1, rgb(240, 238, 230));
+                s.block(0.6, deck_y + 0.31, 0.0, 0.13, 0.012, 0.12, dark);
+                s.mast(0.62, deck_y + 0.32, 0.0, 0.18, false);
+                s.funnel(0.38, deck_y + 0.02, 0.0, 0.075, 0.24, accent, rgb(30, 30, 34));
+                s.cyl_up(0.22, deck_y, 0.0, 0.035, 0.028, 0.11, 8, dark);
+                s.block(0.22, deck_y + 0.085, 0.0, 0.012, 0.012, 0.09, dark);
+                for k in 0..4 {
+                    let u = 0.24 + k as f32 * 0.16;
+                    for sg in [-1.0f32, 1.0] {
+                        s.cyl_to((u, deck_y - 0.08, sg * 0.27), (u, deck_y - 0.08, sg * 0.33), 0.052, 0.052, 10, rgb(20, 20, 22));
+                    }
+                }
+            }
+            ShipKind::Destroyer => {
                 s.turret(len * 0.8, deck_y, 0.0, 0.12, 1.0, 1, 0.28, grey);
                 s.turret(len * 0.2, deck_y, 0.0, 0.11, -1.0, 1, 0.24, grey);
                 s.block_win(len * 0.5, deck_y + 0.09, 0.0, 0.17, 0.09, 0.13, grey);
@@ -1967,7 +1993,7 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
     if hd() {
         if kind == ShipKind::Submarine {
             s.sub_fittings(len, u0, span, grey, dark, accent, seed);
-        } else {
+        } else if kind != ShipKind::Tug {
             s.fittings(kind, len, u0, span, hw, deck_y, hull, deck, grey, dark, accent, seed);
         }
     }

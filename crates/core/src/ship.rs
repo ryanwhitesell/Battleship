@@ -11,6 +11,7 @@ pub enum ShipKind {
     Destroyer,
     Dreadnought,
     Patrol,
+    Tug,
 }
 
 impl ShipKind {
@@ -24,7 +25,7 @@ impl ShipKind {
     ];
 
     /// Everything that can be bought in the fleet builder, largest first.
-    pub const CATALOG: [ShipKind; 7] = [
+    pub const CATALOG: [ShipKind; 8] = [
         ShipKind::Dreadnought,
         ShipKind::Carrier,
         ShipKind::Battleship,
@@ -32,6 +33,7 @@ impl ShipKind {
         ShipKind::Submarine,
         ShipKind::Destroyer,
         ShipKind::Patrol,
+        ShipKind::Tug,
     ];
 
     pub fn len(self) -> u8 {
@@ -42,7 +44,8 @@ impl ShipKind {
             ShipKind::Cruiser => 3,
             ShipKind::Submarine => 3,
             ShipKind::Destroyer => 2,
-            ShipKind::Patrol => 1,
+            ShipKind::Patrol => 2,
+            ShipKind::Tug => 1,
         }
     }
 
@@ -55,7 +58,8 @@ impl ShipKind {
             ShipKind::Cruiser => 5,
             ShipKind::Submarine => 4,
             ShipKind::Destroyer => 3,
-            ShipKind::Patrol => 2,
+            ShipKind::Patrol => 3,
+            ShipKind::Tug => 1,
         }
     }
 
@@ -68,6 +72,7 @@ impl ShipKind {
             ShipKind::Submarine => "Submarine",
             ShipKind::Destroyer => "Destroyer",
             ShipKind::Patrol => "Patrol Boat",
+            ShipKind::Tug => "Tug Boat",
         }
     }
 
@@ -79,7 +84,7 @@ impl ShipKind {
             ShipKind::Battleship => Weapon::Square2,
             ShipKind::Cruiser => Weapon::Line3,
             ShipKind::Submarine => Weapon::Pair,
-            ShipKind::Destroyer | ShipKind::Patrol => Weapon::Single,
+            ShipKind::Destroyer | ShipKind::Patrol | ShipKind::Tug => Weapon::Single,
         }
     }
 }

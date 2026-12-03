@@ -76,18 +76,49 @@ pub fn grad_v(x: f32, y: f32, w: f32, h: f32, top: Color, bot: Color) {
     }
 }
 
+/// Sizes glyphs are actually rasterised at. Anything else is a scaled copy of one of these.
+///
+/// The font atlas is rebuilt whenever it meets a new size, and rebuilding it part-way through
+/// a frame corrupts the text already queued. Sizes here follow the window, zoom and animation,
+/// so without this the interface would glitch whenever one of them moved.
+const RASTER: [u16; 6] = [16, 22, 30, 42, 58, 80];
+
+fn raster(size: f32) -> (u16, f32) {
+    let base = RASTER.iter().copied().find(|r| *r as f32 >= size * 0.92).unwrap_or(RASTER[RASTER.len() - 1]);
+    (base, size.max(1.0) / base as f32)
+}
+
+/// Fills the font atlas with every glyph the interface uses. Call before anything is drawn.
+pub fn warm_font() {
+    let mut chars: String = (32u8..127).map(|c| c as char).collect();
+    chars.push_str("\u{b7}\u{2014}\u{2026}\u{2019}");
+    for size in RASTER {
+        measure_text(&chars, None, size, 1.0);
+    }
+}
+
+pub fn measure(s: &str, size: f32) -> TextDimensions {
+    let (base, scale) = raster(size);
+    measure_text(s, None, base, scale)
+}
+
+pub fn label(s: &str, x: f32, y: f32, size: f32, col: Color) {
+    let (base, scale) = raster(size);
+    draw_text_ex(s, x, y, TextParams { font_size: base, font_scale: scale, color: col, ..Default::default() });
+}
+
 pub fn text_c(s: &str, cx: f32, cy: f32, size: f32, col: Color) {
-    let d = measure_text(s, None, size as u16, 1.0);
+    let d = measure(s, size);
     let (x, y) = ((cx - d.width / 2.0).round(), (cy + size * 0.32).round());
     if size >= 22.0 {
         // soft shadow keeps headings readable over clouds and bright water
-        draw_text(s, x + 1.5, y + 1.5, size, Color::new(0.0, 0.0, 0.0, 0.4 * col.a));
+        label(s, x + 1.5, y + 1.5, size, Color::new(0.0, 0.0, 0.0, 0.4 * col.a));
     }
-    draw_text(s, x, y, size, col);
+    label(s, x, y, size, col);
 }
 
 pub fn text_l(s: &str, x: f32, cy: f32, size: f32, col: Color) {
-    draw_text(s, x.round(), (cy + size * 0.32).round(), size, col);
+    label(s, x.round(), (cy + size * 0.32).round(), size, col);
 }
 
 pub struct Btn {

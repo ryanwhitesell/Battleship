@@ -181,10 +181,10 @@ impl RuleSet {
     pub fn standard_fleet(&self) -> Vec<ShipKind> {
         use ShipKind::*;
         match self.board {
-            i8::MIN..=8 => vec![Battleship, Cruiser, Destroyer, Patrol],
+            i8::MIN..=8 => vec![Battleship, Cruiser, Patrol, Tug],
             9..=11 => ShipKind::CLASSIC.to_vec(),
             12..=13 => vec![Carrier, Battleship, Cruiser, Cruiser, Submarine, Destroyer, Destroyer],
-            _ => vec![Dreadnought, Carrier, Battleship, Battleship, Cruiser, Submarine, Destroyer, Destroyer, Patrol],
+            _ => vec![Dreadnought, Carrier, Battleship, Battleship, Cruiser, Submarine, Destroyer, Patrol, Tug],
         }
     }
 
