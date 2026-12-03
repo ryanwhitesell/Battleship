@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Board is always BOARD x BOARD cells.
+/// The classic board is BOARD x BOARD cells; custom matches may be smaller or larger.
 pub const BOARD: i8 = 10;
+pub const MIN_BOARD: i8 = 8;
+pub const MAX_BOARD: i8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Coord {
@@ -14,8 +16,9 @@ impl Coord {
         Self { x, y }
     }
 
-    pub fn in_bounds(self) -> bool {
-        (0..BOARD).contains(&self.x) && (0..BOARD).contains(&self.y)
+    /// Is this square on a `size` x `size` board?
+    pub fn on(self, size: i8) -> bool {
+        (0..size).contains(&self.x) && (0..size).contains(&self.y)
     }
 
     /// Saturating so hostile client input can never overflow.

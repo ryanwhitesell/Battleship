@@ -1,11 +1,13 @@
 use crate::geom::{Coord, Dir, Orient, BOARD};
 use crate::rng::Rng;
+use crate::rules::{RuleSet, MAX_SHIPS};
 use crate::ship::{Ship, ShipKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placement {
     pub id: u8,
+    pub kind: ShipKind,
     pub origin: Coord,
     pub orient: Orient,
 }
@@ -24,31 +26,43 @@ pub enum Impact {
     Sunk(u8),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Fleet {
     pub ships: Vec<Ship>,
+    /// Width and height of the board this fleet sails on.
+    pub board: i8,
+}
+
+impl Default for Fleet {
+    fn default() -> Self {
+        Fleet { ships: vec![], board: BOARD }
+    }
 }
 
 impl Fleet {
-    pub fn from_placements(ps: &[Placement]) -> Result<Fleet, &'static str> {
-        if ps.len() != ShipKind::ALL.len() {
-            return Err("place every ship");
+    /// Builds a fleet from a client's placements, checking its make-up and layout. Ship ids
+    /// are the positions 0..n.
+    pub fn from_placements(ps: &[Placement], rules: &RuleSet) -> Result<Fleet, &'static str> {
+        if ps.len() > MAX_SHIPS {
+            return Err("too many ships");
         }
-        let mut slots: [Option<Ship>; 5] = [None; 5];
+        let mut slots: Vec<Option<Ship>> = vec![None; ps.len()];
         for p in ps {
             let id = p.id as usize;
             if id >= slots.len() || slots[id].is_some() {
                 return Err("bad ship id");
             }
-            slots[id] = Some(Ship::new(ShipKind::ALL[id], p.origin, p.orient));
+            slots[id] = Some(Ship::new(p.kind, p.origin, p.orient));
         }
-        let mut ships = Vec::with_capacity(5);
+        let mut ships = Vec::with_capacity(slots.len());
         for s in slots {
             ships.push(s.ok_or("place every ship")?);
         }
+        let kinds: Vec<ShipKind> = ships.iter().map(|s| s.kind).collect();
+        rules.check_fleet(&kinds)?;
         for (i, s) in ships.iter().enumerate() {
             for c in s.cells() {
-                if !c.in_bounds() {
+                if !c.on(rules.board) {
                     return Err("ship off the board");
                 }
                 for (j, o) in ships.iter().enumerate() {
@@ -58,34 +72,68 @@ impl Fleet {
                 }
             }
         }
-        Ok(Fleet { ships })
+        Ok(Fleet { ships, board: rules.board })
     }
 
-    pub fn random(rng: &mut Rng) -> Fleet {
-        let mut ships: Vec<Ship> = Vec::with_capacity(5);
-        for kind in ShipKind::ALL {
-            loop {
-                let orient = if rng.chance(0.5) { Orient::H } else { Orient::V };
-                let origin = Coord::new(rng.range(BOARD as u64) as i8, rng.range(BOARD as u64) as i8);
-                let probe = Ship::new(kind, origin, orient);
-                let ok = probe
-                    .cells()
-                    .iter()
-                    .all(|&c| c.in_bounds() && ships.iter().all(|s| s.segment_at(c).is_none()));
-                if ok {
-                    ships.push(probe);
-                    break;
+    /// A random make-up that is legal under `rules`.
+    pub fn random_kinds(rng: &mut Rng, rules: &RuleSet) -> Vec<ShipKind> {
+        if rules.budget == 0 {
+            return rules.standard_fleet();
+        }
+        let mut kinds: Vec<ShipKind> = vec![];
+        loop {
+            let spent: u16 = kinds.iter().map(|k| k.cost()).sum();
+            let cells: usize = kinds.iter().map(|k| k.len() as usize).sum();
+            let options: Vec<ShipKind> = ShipKind::CATALOG
+                .iter()
+                .copied()
+                .filter(|k| spent + k.cost() <= rules.budget && cells + k.len() as usize <= rules.cell_limit())
+                // no more than two of any one class, so random fleets stay varied
+                .filter(|k| kinds.iter().filter(|x| *x == k).count() < 2)
+                .collect();
+            if options.is_empty() || kinds.len() >= MAX_SHIPS {
+                break;
+            }
+            kinds.push(options[rng.range(options.len() as u64) as usize]);
+        }
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.cost()));
+        kinds
+    }
+
+    /// Scatters `kinds` over a board without overlaps.
+    pub fn scatter(rng: &mut Rng, kinds: &[ShipKind], board: i8) -> Fleet {
+        'again: loop {
+            let mut ships: Vec<Ship> = Vec::with_capacity(kinds.len());
+            for &kind in kinds {
+                let mut placed = false;
+                for _ in 0..400 {
+                    let orient = if rng.chance(0.5) { Orient::H } else { Orient::V };
+                    let origin = Coord::new(rng.range(board as u64) as i8, rng.range(board as u64) as i8);
+                    let probe = Ship::new(kind, origin, orient);
+                    if probe.cells().iter().all(|&c| c.on(board) && ships.iter().all(|s| s.segment_at(c).is_none())) {
+                        ships.push(probe);
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    continue 'again;
                 }
             }
+            return Fleet { ships, board };
         }
-        Fleet { ships }
+    }
+
+    pub fn random(rng: &mut Rng, rules: &RuleSet) -> Fleet {
+        let kinds = Fleet::random_kinds(rng, rules);
+        Fleet::scatter(rng, &kinds, rules.board)
     }
 
     pub fn placements(&self) -> Vec<Placement> {
         self.ships
             .iter()
             .enumerate()
-            .map(|(i, s)| Placement { id: i as u8, origin: s.origin, orient: s.orient })
+            .map(|(i, s)| Placement { id: i as u8, kind: s.kind, origin: s.origin, orient: s.orient })
             .collect()
     }
 
@@ -95,7 +143,7 @@ impl Fleet {
         let Some(me) = self.ships.get(id) else { return false };
         let probe = Ship::new(me.kind, origin, orient);
         probe.cells().iter().all(|&c| {
-            c.in_bounds()
+            c.on(self.board)
                 && self
                     .ships
                     .iter()
@@ -139,6 +187,19 @@ impl Fleet {
         Impact::Miss
     }
 
+    /// Squares within `radius` of `center` that hold part of a ship still afloat.
+    pub fn sonar(&self, center: Coord, radius: i8) -> Vec<Coord> {
+        let mut found = vec![];
+        for s in self.ships.iter().filter(|s| !s.is_sunk()) {
+            for c in s.cells() {
+                if (c.x - center.x).abs() <= radius && (c.y - center.y).abs() <= radius {
+                    found.push(c);
+                }
+            }
+        }
+        found
+    }
+
     pub fn all_sunk(&self) -> bool {
         !self.ships.is_empty() && self.ships.iter().all(|s| s.is_sunk())
     }
@@ -147,21 +208,32 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::Mode;
+
+    fn classic() -> RuleSet {
+        RuleSet::for_mode(Mode::Classic)
+    }
 
     fn line_fleet() -> Fleet {
         // Ship i sits on row 2*i, origin x=0, horizontal.
         let ps: Vec<Placement> = (0..5)
-            .map(|i| Placement { id: i, origin: Coord::new(0, 2 * i as i8), orient: Orient::H })
+            .map(|i| Placement { id: i, kind: ShipKind::CLASSIC[i as usize], origin: Coord::new(0, 2 * i as i8), orient: Orient::H })
             .collect();
-        Fleet::from_placements(&ps).unwrap()
+        Fleet::from_placements(&ps, &classic()).unwrap()
+    }
+
+    fn custom(board: i8, budget: u16) -> RuleSet {
+        RuleSet { board, budget, ..RuleSet::for_mode(Mode::Custom) }.sanitized()
     }
 
     #[test]
     fn random_fleets_are_always_valid() {
-        for seed in 0..500 {
+        for seed in 0..300 {
             let mut rng = Rng::new(seed);
-            let f = Fleet::random(&mut rng);
-            Fleet::from_placements(&f.placements()).expect("valid");
+            for rules in [classic(), RuleSet::for_mode(Mode::Kids), custom(8, 90), custom(12, 0), custom(16, 45), custom(16, 0)] {
+                let f = Fleet::random(&mut rng, &rules);
+                Fleet::from_placements(&f.placements(), &rules).expect("valid");
+            }
         }
     }
 
@@ -169,11 +241,30 @@ mod tests {
     fn rejects_overlap_and_off_board() {
         let mut ps = line_fleet().placements();
         ps[1].origin = Coord::new(0, 0);
-        assert!(Fleet::from_placements(&ps).is_err());
+        assert!(Fleet::from_placements(&ps, &classic()).is_err());
         let mut ps = line_fleet().placements();
         ps[0].origin = Coord::new(8, 0); // carrier len 5 runs off the edge
-        assert!(Fleet::from_placements(&ps).is_err());
-        assert!(Fleet::from_placements(&ps[..4]).is_err());
+        assert!(Fleet::from_placements(&ps, &classic()).is_err());
+        assert!(Fleet::from_placements(&ps[..4], &classic()).is_err());
+    }
+
+    #[test]
+    fn classic_cannot_be_altered_and_budgets_are_enforced() {
+        let bent = RuleSet { board: 16, moving: true, pings: 50, ..classic() }.sanitized();
+        assert_eq!(bent, classic());
+        let rules = custom(10, 12);
+        assert!(rules.check_fleet(&[ShipKind::Carrier, ShipKind::Destroyer]).is_ok());
+        assert!(rules.check_fleet(&[ShipKind::Carrier, ShipKind::Battleship]).is_err());
+        assert!(custom(8, 90).check_fleet(&[ShipKind::Dreadnought; 4]).is_err()); // 24 squares on a 19-square limit
+    }
+
+    #[test]
+    fn sonar_sees_only_what_is_still_afloat_nearby() {
+        let mut f = line_fleet();
+        assert_eq!(f.sonar(Coord::new(0, 9), 1).len(), 2);
+        f.impact(Coord::new(0, 8));
+        f.impact(Coord::new(1, 8));
+        assert!(f.sonar(Coord::new(0, 9), 1).is_empty());
     }
 
     #[test]

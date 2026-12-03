@@ -11,11 +11,11 @@ pub mod session;
 pub mod ship;
 
 pub use fleet::{Fleet, Impact, MoveAction, Placement};
-pub use geom::{Coord, Dir, Orient, BOARD};
+pub use geom::{Coord, Dir, Orient, BOARD, MAX_BOARD, MIN_BOARD};
 pub use proto::{
-    CellResult, ClientMsg, Phase, ServerMsg, ServerPacket, ShipReveal, ShipView,
+    CellResult, ClientMsg, Phase, RoomInfo, ServerMsg, ServerPacket, ShipReveal, ShipView,
 };
 pub use rng::Rng;
-pub use rules::{Mode, RuleSet, Weapon};
+pub use rules::{Mode, RuleSet, Weapon, MAX_SHIPS, UNLIMITED};
 pub use session::{Out, Session};
 pub use ship::{Ship, ShipKind};

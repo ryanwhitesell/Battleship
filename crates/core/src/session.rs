@@ -7,7 +7,7 @@ use crate::fleet::{Fleet, Impact};
 use crate::geom::Coord;
 use crate::proto::*;
 use crate::rng::Rng;
-use crate::rules::{RuleSet, Weapon};
+use crate::rules::{RuleSet, Weapon, UNLIMITED};
 
 /// A message addressed to player slot `to` (0 or 1).
 #[derive(Clone, Debug)]
@@ -21,6 +21,9 @@ struct Slot {
     present: bool,
     bot: Option<Bot>,
     fleet: Option<Fleet>,
+    pings: u8,
+    /// Real time: when sonar is next ready. Turn modes: already pinged this turn if non-zero.
+    ping_ready: u64,
 }
 
 struct Pending {
@@ -84,6 +87,8 @@ impl Session {
             present: true,
             bot: if bot { Some(Bot::new(self.rng.next_u64())) } else { None },
             fleet: None,
+            pings: self.rules.pings,
+            ping_ready: 0,
         };
         let mut raw = vec![Out {
             to: idx,
@@ -171,8 +176,9 @@ impl Session {
             ClientMsg::PlaceFleet { ships } => self.place(from, ships, now),
             ClientMsg::Fire { ship, target } => self.fire(from, ship, target, now),
             ClientMsg::Move { ship, action } => self.mv(from, ship, action, now),
+            ClientMsg::Ping { target } => self.ping(from, target, now),
             ClientMsg::Leave => vec![],
-            ClientMsg::CreateRoom { .. } | ClientMsg::JoinRoom { .. } => err(from, "already in a room"),
+            ClientMsg::CreateRoom { .. } | ClientMsg::JoinRoom { .. } | ClientMsg::ListRooms => err(from, "already in a room"),
         }
     }
 
@@ -183,7 +189,7 @@ impl Session {
         if self.slots[from].fleet.is_some() {
             return err(from, "fleet already locked in");
         }
-        let fleet = match Fleet::from_placements(&ships) {
+        let fleet = match Fleet::from_placements(&ships, &self.rules) {
             Ok(f) => f,
             Err(e) => return err(from, e),
         };
@@ -199,9 +205,11 @@ impl Session {
     fn start_battle(&mut self, now: u64) -> Vec<Out> {
         self.phase = Phase::Battle;
         self.turn = self.rng.range(2) as usize;
-        let realtime = self.rules.mode.is_realtime();
+        let realtime = self.rules.realtime;
         let mut out = vec![];
         for i in 0..2 {
+            let enemy = self.slots[1 - i].fleet.as_ref().map(|f| f.ships.iter().map(|s| s.kind).collect()).unwrap_or_default();
+            out.push(Out { to: i, msg: ServerMsg::EnemyFleet(enemy) });
             if realtime {
                 if let Some(f) = self.slots[i].fleet.as_mut() {
                     for s in f.ships.iter_mut() {
@@ -221,19 +229,69 @@ impl Session {
         out
     }
 
-    fn turn_msgs(&self) -> Vec<Out> {
-        (0..2).map(|i| Out { to: i, msg: ServerMsg::Turn { yours: self.turn == i } }).collect()
+    /// Starts the next turn: the player now on turn reloads a step and may ping again.
+    fn turn_msgs(&mut self) -> Vec<Out> {
+        let who = self.turn;
+        let mut out = vec![];
+        self.slots[who].ping_ready = 0;
+        if let Some(f) = self.slots[who].fleet.as_mut() {
+            if f.ships.iter().any(|s| s.reload > 0) {
+                for s in f.ships.iter_mut() {
+                    s.reload = s.reload.saturating_sub(1);
+                }
+                out.push(Out { to: who, msg: ServerMsg::Fleet(views(f)) });
+            }
+        }
+        out.extend((0..2).map(|i| Out { to: i, msg: ServerMsg::Turn { yours: who == i } }));
+        out
+    }
+
+    fn ping(&mut self, from: usize, target: Coord, now: u64) -> Vec<Out> {
+        if self.phase != Phase::Battle {
+            return err(from, "the battle hasn't started");
+        }
+        if !target.on(self.rules.board) {
+            return err(from, "target is off the board");
+        }
+        let realtime = self.rules.realtime;
+        if !realtime && (self.turn != from || !self.pending.is_empty()) {
+            return err(from, "not your turn");
+        }
+        if self.slots[from].pings == 0 {
+            return err(from, "no sonar pings left");
+        }
+        if realtime && now < self.slots[from].ping_ready {
+            return err(from, "sonar is recharging");
+        }
+        if !realtime && self.slots[from].ping_ready != 0 {
+            return err(from, "one ping a turn");
+        }
+        let radius = self.rules.ping_radius();
+        let contacts = match self.slots[1 - from].fleet.as_ref() {
+            Some(f) => f.sonar(target, radius),
+            None => return err(from, "no enemy fleet"),
+        };
+        let slot = &mut self.slots[from];
+        if slot.pings < UNLIMITED {
+            slot.pings -= 1;
+        }
+        slot.ping_ready = if realtime { now + self.rules.ping_cooldown_ms } else { 1 };
+        let (left, ready_at) = (slot.pings, slot.ping_ready);
+        vec![
+            Out { to: from, msg: ServerMsg::Ping { by_you: true, center: target, radius, contacts, left, ready_at } },
+            Out { to: 1 - from, msg: ServerMsg::Ping { by_you: false, center: target, radius, contacts: vec![], left: 0, ready_at: 0 } },
+        ]
     }
 
     fn fire(&mut self, from: usize, ship: u8, target: Coord, now: u64) -> Vec<Out> {
         if self.phase != Phase::Battle {
             return err(from, "the battle hasn't started");
         }
-        let realtime = self.rules.mode.is_realtime();
+        let realtime = self.rules.realtime;
         if !realtime && (self.turn != from || !self.pending.is_empty()) {
             return err(from, "not your turn");
         }
-        if !target.in_bounds() {
+        if !target.on(self.rules.board) {
             return err(from, "target is off the board");
         }
         let weapon = {
@@ -246,12 +304,19 @@ impl Session {
             if s.is_sunk() {
                 return err(from, "that ship is sunk");
             }
-            let weapon = if realtime { s.kind.weapon() } else { Weapon::Single };
+            let mut weapon = if self.rules.specials { s.kind.weapon() } else { Weapon::Single };
             if realtime {
                 if now < s.fire_ready {
                     return err(from, "ship is reloading");
                 }
                 s.fire_ready = now + weapon.cooldown_ms();
+            } else if weapon != Weapon::Single {
+                // still loading: the deck gun speaks instead, so a turn is never wasted
+                if s.reload > 0 {
+                    weapon = Weapon::Single;
+                } else {
+                    s.reload = weapon.reload_turns();
+                }
             }
             weapon
         };
@@ -259,7 +324,7 @@ impl Session {
             .offsets()
             .iter()
             .map(|&(dx, dy)| target.offset(dx, dy))
-            .filter(|c| c.in_bounds())
+            .filter(|c| c.on(self.rules.board))
             .collect();
         let shot = self.next_shot;
         self.next_shot += 1;
@@ -290,7 +355,7 @@ impl Session {
                 },
             },
         ];
-        if realtime {
+        if realtime || self.rules.specials {
             if let Some(f) = self.slots[from].fleet.as_ref() {
                 out.push(Out { to: from, msg: ServerMsg::Fleet(views(f)) });
             }
@@ -302,10 +367,10 @@ impl Session {
         if self.phase != Phase::Battle {
             return err(from, "the battle hasn't started");
         }
-        if !self.rules.mode.allows_move() {
+        if !self.rules.moving {
             return err(from, "ships can't move in this mode");
         }
-        let realtime = self.rules.mode.is_realtime();
+        let realtime = self.rules.realtime;
         if !realtime && (self.turn != from || !self.pending.is_empty()) {
             return err(from, "not your turn");
         }
@@ -389,7 +454,7 @@ impl Session {
                 out.push(Out { to: i, msg: ServerMsg::GameOver { you_won: i == p.by, enemy } });
                 out.push(Out { to: i, msg: ServerMsg::Phase(self.phase) });
             }
-        } else if !self.rules.mode.is_realtime() {
+        } else if !self.rules.realtime {
             if !(self.rules.hit_again && any_hit) {
                 self.turn = 1 - self.turn;
             }
@@ -408,7 +473,7 @@ mod tests {
 
     fn row_fleet() -> Vec<Placement> {
         (0..5)
-            .map(|i| Placement { id: i, origin: Coord::new(0, 2 * i as i8), orient: Orient::H })
+            .map(|i| Placement { id: i, kind: crate::ship::ShipKind::CLASSIC[i as usize], origin: Coord::new(0, 2 * i as i8), orient: Orient::H })
             .collect()
     }
 
@@ -504,6 +569,42 @@ mod tests {
                     s.tick(now);
                     assert!(now < 20_000_000, "{mode:?} seed {seed} never ended");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sonar_is_limited_and_private() {
+        let mut s = human_session(Mode::Tactics);
+        s.handle(0, ClientMsg::PlaceFleet { ships: row_fleet() }, 0);
+        s.handle(1, ClientMsg::PlaceFleet { ships: row_fleet() }, 0);
+        let me = s.turn;
+        let outs = s.handle(me, ClientMsg::Ping { target: Coord::new(0, 0) }, 10);
+        assert!(has(&outs, me, |m| matches!(m, ServerMsg::Ping { by_you: true, contacts, left: 2, .. } if !contacts.is_empty())));
+        assert!(has(&outs, 1 - me, |m| matches!(m, ServerMsg::Ping { by_you: false, contacts, .. } if contacts.is_empty())));
+        let again = s.handle(me, ClientMsg::Ping { target: Coord::new(5, 5) }, 11);
+        assert!(has(&again, me, |m| matches!(m, ServerMsg::Error { .. })));
+        let mut classic = human_session(Mode::Classic);
+        classic.handle(0, ClientMsg::PlaceFleet { ships: row_fleet() }, 0);
+        classic.handle(1, ClientMsg::PlaceFleet { ships: row_fleet() }, 0);
+        let me = classic.turn;
+        let no = classic.handle(me, ClientMsg::Ping { target: Coord::new(0, 0) }, 10);
+        assert!(has(&no, me, |m| matches!(m, ServerMsg::Error { .. })));
+    }
+
+    /// Every mix of the hosting switches must still produce games that end.
+    #[test]
+    fn bots_finish_custom_games() {
+        for (seed, board, realtime, moving, specials, budget) in [(1u64, 8i8, false, true, true, 20u16), (2, 14, false, false, true, 0), (3, 16, true, true, true, 60), (4, 12, true, false, false, 0)] {
+            let rules = RuleSet { board, realtime, moving, specials, budget, ..RuleSet::for_mode(Mode::Custom) }.sanitized();
+            let mut s = Session::new("BOTS".into(), rules, seed);
+            s.add_player(true, 0).unwrap();
+            s.add_player(true, 0).unwrap();
+            let mut now = 0;
+            while !matches!(s.phase(), Phase::Over { .. }) {
+                now += 50;
+                s.tick(now);
+                assert!(now < 40_000_000, "seed {seed} never ended");
             }
         }
     }

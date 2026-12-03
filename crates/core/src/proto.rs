@@ -2,17 +2,21 @@
 
 use crate::fleet::{MoveAction, Placement};
 use crate::geom::{Coord, Orient};
-use crate::rules::{Mode, RuleSet};
+use crate::rules::RuleSet;
 use crate::ship::{Ship, ShipKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
-    CreateRoom { mode: Mode, vs_bot: bool },
+    CreateRoom { rules: RuleSet, vs_bot: bool },
     JoinRoom { code: String },
+    /// Ask for the open games.
+    ListRooms,
     PlaceFleet { ships: Vec<Placement> },
     Fire { ship: u8, target: Coord },
     Move { ship: u8, action: MoveAction },
+    /// Sonar the enemy water around a square.
+    Ping { target: Coord },
     Leave,
 }
 
@@ -34,6 +38,7 @@ pub struct ShipView {
     pub damage: u8,
     pub fire_ready: u64,
     pub move_ready: u64,
+    pub reload: u8,
 }
 
 impl ShipView {
@@ -46,6 +51,7 @@ impl ShipView {
             damage: s.damage,
             fire_ready: s.fire_ready,
             move_ready: s.move_ready,
+            reload: s.reload,
         }
     }
 
@@ -83,8 +89,22 @@ pub struct CellResult {
     pub hit: bool,
 }
 
+/// A game waiting for a second player.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoomInfo {
+    pub code: String,
+    pub rules: RuleSet,
+    /// Seconds since it was opened.
+    pub waiting: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerMsg {
+    Rooms(Vec<RoomInfo>),
+    /// The classes in the enemy fleet, indexed by ship id (never their positions).
+    EnemyFleet(Vec<ShipKind>),
+    /// A sonar sweep. The pinging side gets the contacts; the other only learns where.
+    Ping { by_you: bool, center: Coord, radius: i8, contacts: Vec<Coord>, left: u8, ready_at: u64 },
     RoomJoined { code: String, you: u8, rules: RuleSet },
     Phase(Phase),
     OpponentReady,

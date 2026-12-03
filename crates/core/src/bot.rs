@@ -72,7 +72,7 @@ impl Bot {
             ServerMsg::Error { .. } => {
                 // A rejected move shouldn't stall a turn-based bot.
                 if let Some(r) = self.rules {
-                    if !r.mode.is_realtime() {
+                    if !r.realtime {
                         self.my_turn = true;
                         self.wake_at = now + 600;
                     }
@@ -90,16 +90,16 @@ impl Bot {
         match self.phase {
             Some(Phase::Placement) if !self.placed => {
                 self.placed = true;
-                let fleet = Fleet::random(&mut self.rng);
+                let fleet = Fleet::random(&mut self.rng, &rules);
                 vec![ClientMsg::PlaceFleet { ships: fleet.placements() }]
             }
             Some(Phase::Battle) => {
-                if rules.mode.is_realtime() {
+                if rules.realtime {
                     self.poll_realtime(now, rules)
                 } else if self.my_turn {
                     self.my_turn = false;
                     self.wake_at = now + 400;
-                    if rules.mode.allows_move() && self.rng.chance(0.10) {
+                    if rules.moving && self.rng.chance(0.10) {
                         if let Some(m) = self.random_move() {
                             return vec![m];
                         }
@@ -127,7 +127,7 @@ impl Bot {
             self.wake_at = now + 250;
             return vec![];
         }
-        if rules.mode.allows_move() && self.rng.chance(0.12) {
+        if rules.moving && self.rng.chance(0.12) {
             if let Some(m) = self.random_move() {
                 self.wake_at = now + self.rng.between(1800, 3200);
                 return vec![m];
@@ -157,11 +157,12 @@ impl Bot {
     /// Hunt/target: finish off known hits first (preferring to extend a line),
     /// otherwise sweep a checkerboard.
     fn pick_target(&mut self) -> Coord {
+        let size = self.rules.map_or(BOARD, |r| r.board);
         let mut cands: Vec<(Coord, i32)> = vec![];
         for h in &self.open_hits {
             for (dx, dy) in [(1i8, 0i8), (-1, 0), (0, 1), (0, -1)] {
                 let c = h.offset(dx, dy);
-                if c.in_bounds() && !self.tried.contains(&c) {
+                if c.on(size) && !self.tried.contains(&c) {
                     let behind = h.offset(-dx, -dy);
                     let bonus = if self.open_hits.contains(&behind) { 3 } else { 1 };
                     cands.push((c, bonus));
@@ -174,8 +175,8 @@ impl Bot {
         }
         let mut parity = vec![];
         let mut any = vec![];
-        for y in 0..BOARD {
-            for x in 0..BOARD {
+        for y in 0..size {
+            for x in 0..size {
                 let c = Coord::new(x, y);
                 if !self.tried.contains(&c) {
                     any.push(c);
@@ -187,7 +188,9 @@ impl Bot {
         }
         let pool = if !parity.is_empty() { parity } else { any };
         if pool.is_empty() {
-            return Coord::new(self.rng.range(BOARD as u64) as i8, self.rng.range(BOARD as u64) as i8);
+            // ships can move, so once every square has been tried, start the search over
+            self.tried.clear();
+            return Coord::new(self.rng.range(size as u64) as i8, self.rng.range(size as u64) as i8);
         }
         pool[self.rng.range(pool.len() as u64) as usize]
     }

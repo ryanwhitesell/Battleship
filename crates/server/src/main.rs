@@ -11,7 +11,7 @@ use axum::{
     routing::get,
     Router,
 };
-use battleship_core::{ClientMsg, Phase, RuleSet, Rng, ServerMsg, ServerPacket, Session};
+use battleship_core::{ClientMsg, Phase, RoomInfo, Rng, ServerMsg, ServerPacket, Session};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -31,6 +31,7 @@ struct Room {
     session: Session,
     tx: [Option<UnboundedSender<String>>; 2],
     idle_since: Option<Instant>,
+    opened: Instant,
 }
 
 struct Lobby {
@@ -61,11 +62,14 @@ fn deliver(room: &Room, now: u64, outs: Vec<battleship_core::Out>) {
     }
 }
 
-fn send_error(tx: &UnboundedSender<String>, now: u64, message: &str) {
-    let pkt = ServerPacket { now, msg: ServerMsg::Error { message: message.to_string() } };
-    if let Ok(s) = serde_json::to_string(&pkt) {
+fn send(tx: &UnboundedSender<String>, now: u64, msg: ServerMsg) {
+    if let Ok(s) = serde_json::to_string(&ServerPacket { now, msg }) {
         let _ = tx.send(s);
     }
+}
+
+fn send_error(tx: &UnboundedSender<String>, now: u64, message: &str) {
+    send(tx, now, ServerMsg::Error { message: message.to_string() });
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(app): State<App>) -> Response {
@@ -99,7 +103,18 @@ async fn connection(socket: WebSocket, app: App) {
         };
         let mut lobby = app.lobby.lock().unwrap();
         match (&seat, msg) {
-            (None, ClientMsg::CreateRoom { mode, vs_bot }) => {
+            (None, ClientMsg::ListRooms) => {
+                let mut open: Vec<RoomInfo> = lobby
+                    .rooms
+                    .values()
+                    .filter(|r| r.session.phase() == Phase::Waiting && r.session.human_count() == 1)
+                    .map(|r| RoomInfo { code: r.session.code.clone(), rules: r.session.rules, waiting: r.opened.elapsed().as_secs() as u32 })
+                    .collect();
+                open.sort_by_key(|r| r.waiting);
+                open.truncate(40);
+                send(&tx, now, ServerMsg::Rooms(open));
+            }
+            (None, ClientMsg::CreateRoom { rules, vs_bot }) => {
                 if lobby.rooms.len() >= MAX_ROOMS {
                     send_error(&tx, now, "server is full, try again soon");
                     continue;
@@ -113,7 +128,7 @@ async fn connection(socket: WebSocket, app: App) {
                     }
                 };
                 let seed = lobby.rng.next_u64();
-                let mut session = Session::new(code.clone(), RuleSet::for_mode(mode), seed);
+                let mut session = Session::new(code.clone(), rules.sanitized(), seed);
                 let mut room_outs = vec![];
                 match session.add_player(false, now) {
                     Ok((_, outs)) => room_outs.extend(outs),
@@ -127,7 +142,7 @@ async fn connection(socket: WebSocket, app: App) {
                         room_outs.extend(outs);
                     }
                 }
-                let room = Room { session, tx: [Some(tx.clone()), None], idle_since: None };
+                let room = Room { session, tx: [Some(tx.clone()), None], idle_since: None, opened: Instant::now() };
                 deliver(&room, now, room_outs);
                 lobby.rooms.insert(code.clone(), room);
                 seat = Some((code, 0));
