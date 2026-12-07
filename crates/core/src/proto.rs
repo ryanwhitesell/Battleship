@@ -17,6 +17,12 @@ pub enum ClientMsg {
     Move { ship: u8, action: MoveAction },
     /// Sonar the enemy water around a square.
     Ping { target: Coord },
+    /// Arena host: begin once at least two captains are aboard.
+    StartGame,
+    /// Arena host: fill a seat with a computer captain.
+    AddBot,
+    /// Arena: pick your side (when teams are on), while still in the lobby.
+    SetTeam { team: u8 },
     Leave,
 }
 
@@ -89,11 +95,49 @@ pub struct CellResult {
     pub hit: bool,
 }
 
-/// A game waiting for a second player.
+/// One captain in an arena, as everyone sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    pub slot: u8,
+    pub bot: bool,
+    pub host: bool,
+    pub team: u8,
+    /// Fleet deployed (placement) .
+    pub ready: bool,
+    pub alive: bool,
+    pub ships: u8,
+    /// Squares of enemy ships this captain has hit.
+    pub hits: u16,
+}
+
+/// A teammate's ship, shared with the rest of the team.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllyShip {
+    pub owner: u8,
+    pub ship: ShipReveal,
+    pub damage: u8,
+}
+
+/// One square of an arena bomb: who, if anyone, was in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaCell {
+    pub coord: Coord,
+    pub hit: bool,
+    pub victim: Option<u8>,
+}
+
+/// Arena ship ids on the wire: owner and the ship's number in their fleet.
+pub fn wire_id(owner: usize, ship: usize) -> u8 {
+    (owner * 8 + ship) as u8
+}
+
+/// A game waiting for more players.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoomInfo {
     pub code: String,
     pub rules: RuleSet,
+    /// Captains aboard now.
+    pub joined: u8,
     /// Seconds since it was opened.
     pub waiting: u32,
 }
@@ -131,6 +175,24 @@ pub enum ServerMsg {
     },
     GameOver { you_won: bool, enemy: Vec<ShipReveal> },
     Error { message: String },
+    /// Arena: who is aboard, their sides and how they are doing.
+    Roster(Vec<RosterEntry>),
+    /// Arena teams: where your teammates' ships are.
+    Allies(Vec<AllyShip>),
+    /// Arena, turn-based: whose go it is and when it runs out (server clock).
+    ArenaTurn { who: u8, deadline: u64 },
+    /// Arena: a bomb in the air; everyone sees where it is going. `ship` is only for the shooter.
+    ArenaShot {
+        shot: u32,
+        by: u8,
+        ship: Option<u8>,
+        targets: Vec<Coord>,
+        launched_at: u64,
+        impact_at: u64,
+    },
+    /// Arena: where it landed. Sunk ships carry `wire_id`s.
+    ArenaResolved { shot: u32, by: u8, cells: Vec<ArenaCell>, sunk: Vec<ShipReveal> },
+    PlayerLeft { slot: u8 },
 }
 
 /// Every server frame carries the authoritative clock so clients can show

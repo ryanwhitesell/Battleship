@@ -26,6 +26,17 @@ art and audio included, is generated procedurally. It plays on desktop and on ta
 - fleet by points: pick ships from the catalog within a budget, or randomize a fleet
 - "hit again" (a hit earns another shot)
 
+**Arena** (host only) puts 2 to 8 captains on ONE shared sea. Everyone's fleet sits on the same board, so a bomb can
+hit anybody, friends included. The host picks:
+
+- captains (max 2 to 8; the host can fill empty seats with bots) and optional teams (2 to 4; teammates see each other's ships)
+- board size 8 to 16, turn-based (30 s per turn, then you lose it) or real time
+- random deployment (the server scatters everyone) or each captain's own start zone
+- queued shots (line up a shot while others take their turns), moving ships, special weapons, sonar, hit-again
+
+Fleets shrink as the sea gets more crowded, so 8 captains on a 16x16 board get a smaller fleet than 2 on a 10x10.
+The last captain (or team) afloat wins; sunk captains keep watching.
+
 Ship catalog: Dreadnought (6), Carrier (5), Battleship (4), Cruiser (3), Submarine (3), Destroyer (2),
 Patrol Boat (2), Tug Boat (1).
 

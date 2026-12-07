@@ -137,3 +137,22 @@ pub fn button(inp: &Input, r: Rect, label: &str, enabled: bool, style: &Btn, siz
     text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, tc);
     enabled && inp.tapped_in(r)
 }
+
+/// A colour for each seat of an arena.
+pub fn slot_col(i: usize) -> Color {
+    [
+        rgb(235, 84, 84),
+        rgb(84, 160, 240),
+        rgb(98, 210, 120),
+        rgb(245, 200, 70),
+        rgb(190, 110, 235),
+        rgb(70, 215, 215),
+        rgb(245, 140, 60),
+        rgb(236, 130, 190),
+    ][i % 8]
+}
+
+/// A colour for each arena team.
+pub fn team_col(t: u8) -> Color {
+    [rgb(190, 60, 60), rgb(50, 110, 200), rgb(50, 150, 90), rgb(190, 150, 40)][t as usize % 4]
+}

@@ -9,7 +9,7 @@ use crate::ui::*;
 use crate::console::{self, Assets};
 use crate::world3d::{self, Cam, Fx3, Mb, Side, View};
 use battleship_core::{
-    ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RoomInfo, RuleSet, Rng,
+    AllyShip, ArenaCell, ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RoomInfo, RosterEntry, RuleSet, Rng,
     ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon, MAX_BOARD, MAX_SHIPS, MIN_BOARD, UNLIMITED,
 };
 use macroquad::prelude::*;
@@ -22,6 +22,7 @@ enum Scene {
     Menu,
     ModePick { host: bool },
     Options { host: bool },
+    ArenaOptions { host: bool },
     Join,
     Backgrounds,
     Settings,
@@ -38,6 +39,8 @@ struct Mark {
 struct Proj {
     shot: u32,
     by_you: bool,
+    /// Which board it comes down on: your own in a duel when you are the target, else the enemy's.
+    side: Side,
     ship: Option<u8>,
     target: Coord,
     born: f64,
@@ -105,9 +108,67 @@ struct Match {
     battle_began: f64,
     over_at: Option<f64>,
     summary_hidden: bool,
+    /// Arena: your seat, everyone aboard, your teammates' ships, whose turn it is and when it runs out.
+    you: u8,
+    roster: Vec<RosterEntry>,
+    allies: Vec<AllyShip>,
+    turn_who: Option<u8>,
+    deadline: u64,
+    /// Arena deployment zone (x, y, w, h) while placing by hand.
+    zone: Option<(i8, i8, i8, i8)>,
+    /// Arena: which captain each hit square belongs to.
+    victim_at: HashMap<Coord, u8>,
 }
 
 impl Match {
+    /// Arena: seats of the captains you are fighting (everyone but you and your team).
+    fn foes(&self) -> Vec<u8> {
+        let mine = self.roster.iter().find(|e| e.slot == self.you).map(|e| e.team);
+        self.roster
+            .iter()
+            .filter(|e| e.slot != self.you && !(self.rules.teams > 0 && Some(e.team) == mine))
+            .map(|e| e.slot)
+            .collect()
+    }
+
+    /// Hull left across the whole enemy: 1.0 untouched, 0.0 everyone sunk. In an arena it is
+    /// the hit squares of all foes against their combined size.
+    fn enemy_hull(&self) -> f32 {
+        if self.arena() {
+            let foes = self.foes();
+            let total: usize = self.kinds.iter().map(|k| k.len() as usize).sum::<usize>() * foes.len();
+            let hit = self.enemy_marks.iter().filter(|(c, k)| k.hit && self.victim_at.get(*c).is_some_and(|v| foes.contains(v))).count();
+            return (1.0 - hit as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        }
+        let hits = self.enemy_marks.values().filter(|k| k.hit).count();
+        (1.0 - hits as f32 / self.enemy_kinds.iter().map(|k| k.len() as f32).sum::<f32>().max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Fleet-status lamps: for each ship class, the share of foes that have lost theirs.
+    fn foes_sunk(&self) -> Vec<f32> {
+        let foes = self.foes();
+        (0..self.kinds.len())
+            .map(|i| {
+                let lost = foes.iter().filter(|f| self.enemy_sunk.iter().any(|s| s.id == **f * 8 + i as u8)).count();
+                lost as f32 / foes.len().max(1) as f32
+            })
+            .collect()
+    }
+
+    fn arena(&self) -> bool {
+        self.rules.mode == Mode::Arena
+    }
+
+    fn name_of(&self, slot: u8) -> String {
+        if slot == self.you {
+            return "You".to_string();
+        }
+        match self.roster.iter().find(|e| e.slot == slot) {
+            Some(e) if e.bot => format!("Bot {}", slot + 1),
+            _ => format!("Player {}", slot + 1),
+        }
+    }
+
     fn new(rules: RuleSet, code: String) -> Self {
         let building = rules.budget > 0;
         let kinds = if building { vec![] } else { rules.standard_fleet() };
@@ -153,6 +214,13 @@ impl Match {
             battle_began: 0.0,
             over_at: None,
             summary_hidden: false,
+            you: 0,
+            roster: vec![],
+            allies: vec![],
+            turn_who: None,
+            deadline: 0,
+            zone: None,
+            victim_at: HashMap::new(),
         }
     }
 }
@@ -220,6 +288,10 @@ pub struct App {
     connected_at: f64,
     /// The host's custom settings.
     custom: RuleSet,
+    /// The host's arena settings.
+    arena: RuleSet,
+    /// Playing an arena against the computer: bots still to seat when the room opens.
+    fill_bots: Option<u8>,
     rmb_down: Option<Vec2>,
     /// A right click that wasn't a camera drag, this frame.
     right_click: Option<Vec2>,
@@ -300,6 +372,8 @@ impl App {
             asked_rooms: 0.0,
             connected_at: 0.0,
             custom: RuleSet::for_mode(Mode::Custom),
+            arena: RuleSet::for_mode(Mode::Arena),
+            fill_bots: None,
             rmb_down: None,
             right_click: None,
             conn_active: false,
@@ -431,6 +505,7 @@ impl App {
             Scene::Menu => self.menu(&th),
             Scene::ModePick { host } => self.mode_pick(&th, host),
             Scene::Options { host } => self.options(&th, host),
+            Scene::ArenaOptions { host } => self.arena_options(&th, host),
             Scene::Join => self.join(&th),
             Scene::Backgrounds => self.backgrounds(&th),
             Scene::Settings => self.settings_scene(&th),
@@ -672,14 +747,16 @@ impl App {
         text_c("Choose a ruleset", w / 2.0, h * 0.1 + 36.0 * k, 22.0 * k, th.dim);
         let portrait = h > w;
         let m = 10.0 * k;
-        let count = Mode::ALL.len() as f32;
+        let mut modes: Vec<Mode> = Mode::ALL.to_vec();
+        modes.push(Mode::Arena);
+        let count = modes.len() as f32;
         let (cw, ch) = if portrait { (w - 2.0 * m, (h * 0.64 - m * count) / count) } else { ((w - m * (count + 1.0)) / count, h * 0.46) };
         let y0 = h * 0.2;
         let mut chosen = None;
-        for (i, mode) in Mode::ALL.iter().enumerate() {
+        for (i, mode) in modes.iter().enumerate() {
             let r = if portrait { Rect::new(m, y0 + i as f32 * (ch + m), cw, ch) } else { Rect::new(m + i as f32 * (cw + m), y0, cw, ch) };
             let hot = self.inp.down && r.contains(self.inp.press_pos) && r.contains(self.inp.pos);
-            let base = [rgb(36, 84, 130), rgb(170, 110, 30), rgb(60, 100, 70), rgb(150, 50, 40), rgb(92, 62, 130)][i];
+            let base = [rgb(36, 84, 130), rgb(170, 110, 30), rgb(60, 100, 70), rgb(150, 50, 40), rgb(92, 62, 130), rgb(24, 112, 116)][i];
             fill_round(r.x, r.y + 4.0, r.w, r.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.35));
             fill_round(r.x, r.y, r.w, r.h, 16.0, if hot { lerp_c(base, BLACK, 0.3) } else { base });
             let title = (r.w * 0.2).min(r.h * 0.3).min(30.0 * k);
@@ -695,7 +772,9 @@ impl App {
         }
         if let Some(mode) = chosen {
             self.audio.play(Sfx::Tap);
-            if mode == Mode::Custom {
+            if mode == Mode::Arena {
+                self.scene = Scene::ArenaOptions { host };
+            } else if mode == Mode::Custom {
                 self.scene = Scene::Options { host };
             } else {
                 self.begin(ClientMsg::CreateRoom { rules: RuleSet::for_mode(mode), vs_bot: !host });
@@ -773,6 +852,97 @@ impl App {
         }
     }
 
+    /// The arena switches: how many captains, teams, board, turns, deployment and the usual extras.
+    fn arena_options(&mut self, th: &Theme, host: bool) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        text_c("Arena", w / 2.0, h * 0.07, 36.0 * k, th.text);
+        text_c(if host { "Up to eight captains on one shared sea" } else { "Captains counts you; computer captains fill the rest" }, w / 2.0, h * 0.07 + 30.0 * k, 19.0 * k, th.dim);
+        let c = self.arena;
+        let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+        let pings = match c.pings {
+            0 => "OFF".to_string(),
+            UNLIMITED => "UNLIMITED".to_string(),
+            n => n.to_string(),
+        };
+        let rows: [(&str, String, bool); 10] = [
+            (if host { "Captains (max)" } else { "Captains" }, c.players.to_string(), true),
+            ("Teams", if c.teams == 0 { "NONE".into() } else { format!("{} TEAMS", c.teams) }, true),
+            ("Board size", format!("{0} x {0}", c.board), true),
+            ("Turns", if c.realtime { "REAL TIME".into() } else { "IN TURN".into() }, true),
+            ("Deployment", if c.random_place { "RANDOM".into() } else { "OWN ZONES".into() }, true),
+            ("Queue shots", if c.realtime { "-".into() } else { on(c.queue) }, !c.realtime),
+            ("Moving ships", on(c.moving), true),
+            ("Special weapons", on(c.specials), true),
+            ("Sonar pings", pings, true),
+            ("Hit shoots again", if c.realtime { "-".into() } else { on(c.hit_again) }, !c.realtime),
+        ];
+        let wide = w > h * 1.1;
+        let cols = if wide { 2 } else { 1 };
+        let per = rows.len().div_ceil(cols);
+        let pw = if wide { (w * 0.96).min(1100.0 * k) } else { (w * 0.94).min(640.0 * k) };
+        let x0 = (w - pw) / 2.0;
+        let cw = (pw - if wide { 14.0 } else { 0.0 }) / cols as f32;
+        let rh = ((h * 0.66) / (per as f32 + 0.6)).min(66.0 * k);
+        let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        let mut step: Option<(usize, i32)> = None;
+        for (i, (name, value, enabled)) in rows.iter().enumerate() {
+            let (col, row) = (i / per, i % per);
+            let x = x0 + col as f32 * (cw + 14.0);
+            let y = h * 0.16 + row as f32 * (rh + 6.0);
+            fill_round(x, y, cw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.42));
+            text_l(name, x + 12.0, y + rh * 0.5, (rh * 0.38).min(21.0 * k), th.text);
+            let bs = rh - 10.0;
+            let minus = Rect::new(x + cw * 0.5, y + 5.0, bs, bs);
+            let plus = Rect::new(x + cw - bs - 8.0, y + 5.0, bs, bs);
+            if button(&self.inp, minus, "<", *enabled, &style, bs * 0.55) {
+                step = Some((i, -1));
+            }
+            if button(&self.inp, plus, ">", *enabled, &style, bs * 0.55) {
+                step = Some((i, 1));
+            }
+            text_c(value, (minus.x + minus.w + plus.x) / 2.0, y + rh * 0.5, (rh * 0.36).min(19.0 * k), rgb(255, 220, 130));
+        }
+        if let Some((i, d)) = step {
+            self.audio.play(Sfx::Tap);
+            let cycle = |list: &[u16], v: u16| -> u16 {
+                let at = list.iter().position(|x| *x == v).unwrap_or(0) as i32;
+                list[(at + d).rem_euclid(list.len() as i32) as usize]
+            };
+            let r = &mut self.arena;
+            match i {
+                0 => r.players = (r.players as i32 + d).clamp(2, battleship_core::MAX_PLAYERS as i32) as u8,
+                1 => {
+                    let mut opts: Vec<u16> = vec![0];
+                    opts.extend(2..=(r.players / 2).min(4) as u16);
+                    r.teams = cycle(&opts, r.teams as u16) as u8;
+                }
+                2 => r.board = (r.board as i32 + d).clamp(MIN_BOARD as i32, MAX_BOARD as i32) as i8,
+                3 => r.realtime = !r.realtime,
+                4 => r.random_place = !r.random_place,
+                5 => r.queue = !r.queue,
+                6 => r.moving = !r.moving,
+                7 => r.specials = !r.specials,
+                8 => r.pings = cycle(&[0, 3, 6, 10, UNLIMITED as u16], r.pings as u16) as u8,
+                _ => r.hit_again = !r.hit_again,
+            }
+            *r = r.sanitized();
+        }
+        let bh = (h * 0.08).clamp(44.0, 60.0 * k);
+        let bx = (w - pw.min(640.0 * k)) / 2.0;
+        let bw = pw.min(640.0 * k);
+        if button(&self.inp, Rect::new(bx, h - bh - 14.0, bw * 0.32, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.42) {
+            self.scene = Scene::ModePick { host };
+        }
+        if button(&self.inp, Rect::new(bx + bw * 0.36, h - bh - 14.0, bw * 0.64, bh), if host { "Open room" } else { "Start battle" }, true, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
+            self.audio.play(Sfx::Tap);
+            let rules = self.arena.sanitized();
+            // against the computer: once the room exists, seat the bots and start at once
+            self.fill_bots = (!host).then_some(rules.players - 1);
+            self.begin(ClientMsg::CreateRoom { rules, vs_bot: false });
+        }
+    }
+
     fn begin(&mut self, msg: ClientMsg) {
         net::connect();
         net::send(&msg);
@@ -822,6 +992,15 @@ impl App {
             let r = room.rules;
             text_l(&format!("{}  {}", r.mode.name(), room.code), x + 14.0, y + rh * 0.32, (rh * 0.34).min(24.0 * k), WHITE);
             let mut tags = vec![format!("{0}x{0}", r.board), if r.realtime { "real time".into() } else { "turns".into() }];
+            if r.mode == Mode::Arena {
+                tags.insert(0, format!("{}/{} captains", room.joined, r.players));
+                if r.teams > 0 {
+                    tags.push(format!("{} teams", r.teams));
+                }
+                if r.random_place {
+                    tags.push("random deploy".into());
+                }
+            }
             if r.moving {
                 tags.push("moving".into());
             }
@@ -933,11 +1112,94 @@ impl App {
                 }
                 self.audio.play(Sfx::Sonar);
             }
-            ServerMsg::RoomJoined { code, rules, .. } => {
+            ServerMsg::RoomJoined { code, rules, you } => {
                 world3d::set_board(rules.board as i32);
-                self.m = Some(Match::new(rules, code));
+                let mut m = Match::new(rules, code);
+                m.you = you;
+                m.zone = (rules.mode == Mode::Arena && !rules.random_place).then(|| rules.zone(you as usize));
+                self.m = Some(m);
+                if let Some(n) = self.fill_bots.take() {
+                    for _ in 0..n {
+                        net::send(&ClientMsg::AddBot);
+                    }
+                    net::send(&ClientMsg::StartGame);
+                }
                 self.scene = Scene::Match;
             }
+            ServerMsg::Roster(list) => {
+                let mut note = None;
+                if let Some(m) = self.m.as_mut() {
+                    for e in &list {
+                        let was = m.roster.iter().find(|o| o.slot == e.slot).map_or(true, |o| o.alive);
+                        if was && !e.alive && matches!(m.phase, Phase::Battle) {
+                            note = Some(if e.slot == m.you { "You're out - watching the rest".to_string() } else { format!("{} is out!", m.name_of(e.slot)) });
+                        }
+                    }
+                    m.roster = list;
+                    m.opp_ready = m.roster.iter().filter(|e| e.ready).count() + 1 >= m.roster.len();
+                    if let Some(t) = note {
+                        m.banner = Some((t, now, rgb(255, 200, 120)));
+                    }
+                }
+            }
+            ServerMsg::Allies(list) => {
+                if let Some(m) = self.m.as_mut() {
+                    m.allies = list;
+                }
+            }
+            ServerMsg::ArenaTurn { who, deadline } => {
+                if let Some(m) = self.m.as_mut() {
+                    m.turn_who = Some(who);
+                    m.deadline = deadline;
+                    m.my_turn = who == m.you;
+                    m.busy = false;
+                    if m.my_turn {
+                        m.ping_ready = 0;
+                        self.audio.play(Sfx::Ready);
+                    }
+                }
+            }
+            ServerMsg::PlayerLeft { slot } => {
+                if let Some(m) = self.m.as_mut() {
+                    let who = m.name_of(slot);
+                    m.banner = Some((format!("{who} left the battle"), now, rgb(255, 220, 120)));
+                }
+            }
+            ServerMsg::ArenaShot { shot, by, ship, targets, launched_at, impact_at } => {
+                let dur = (impact_at.saturating_sub(launched_at)) as f32 / 1000.0;
+                let mut mine = false;
+                if let Some(m) = self.m.as_mut() {
+                    mine = by == m.you;
+                    for (i, t) in targets.iter().enumerate() {
+                        m.projs.push(Proj {
+                            shot,
+                            by_you: mine,
+                            side: Side::Enemy,
+                            ship,
+                            target: *t,
+                            born: now,
+                            delay: i as f32 * 0.06,
+                            dur: (dur - 0.05).max(0.3),
+                            sky_x: gen_range(-0.25, 0.25),
+                            last_smoke: 0.0,
+                        });
+                    }
+                    if mine {
+                        if let (Some(sid), Some(t)) = (ship, targets.first()) {
+                            if m.rules.realtime {
+                                m.gun_orders.insert(sid, (*t, now));
+                            } else {
+                                for v in m.fleet.iter().filter(|v| !v.is_sunk()) {
+                                    m.gun_orders.insert(v.id, (*t, now));
+                                }
+                            }
+                        }
+                        m.busy = !m.rules.realtime;
+                    }
+                }
+                self.audio.play(if mine { Sfx::Launch } else { Sfx::Whistle });
+            }
+            ServerMsg::ArenaResolved { shot, by, cells, sunk } => self.on_arena_resolved(shot, by, cells, sunk),
             ServerMsg::Phase(p) => {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
@@ -996,6 +1258,7 @@ impl App {
                         m.projs.push(Proj {
                             shot,
                             by_you,
+                            side: if by_you { Side::Enemy } else { Side::Own },
                             ship,
                             target: *t,
                             born: now,
@@ -1114,6 +1377,91 @@ impl App {
         }
     }
 
+    /// An arena bomb has landed. Everyone sees every splash on the shared sea; the victim feels it too.
+    fn on_arena_resolved(&mut self, shot: u32, by: u8, cells: Vec<ArenaCell>, sunk: Vec<ShipReveal>) {
+        let lay = self.layout();
+        let now = self.time;
+        let Some(m) = self.m.as_mut() else { return };
+        let you = m.you;
+        let by_you = by == you;
+        m.projs.retain(|p| p.shot != shot);
+        let (mut any_hit, mut hit_me) = (false, false);
+        for c in &cells {
+            let fnorm = lay.cam.frame(Side::Enemy).n;
+            let wc = lay.cam.cell_center(Side::Enemy, c.coord) + fnorm * 0.2;
+            let (pos, cell) = (lay.cam.project(wc), lay.cam.cell_px(wc));
+            m.enemy_marks.insert(c.coord, Mark { hit: c.hit, born: now });
+            if let Some(v) = c.victim {
+                m.victim_at.insert(c.coord, v);
+            }
+            if by_you {
+                m.your_shots.push(c.hit);
+            }
+            if c.hit {
+                any_hit = true;
+                if self.realistic {
+                    self.fx3.explode_hit(wc, fnorm);
+                } else {
+                    self.fx.explosion(pos, cell);
+                }
+            } else if self.realistic {
+                self.fx3.explode_miss(wc - fnorm * if self.console { 0.04 } else { 0.2 }, fnorm, true);
+            } else {
+                self.fx.splash(pos, cell);
+            }
+            if c.victim == Some(you) {
+                hit_me = true;
+                m.their_shots.push(true);
+                let on = lay.cam.frame(Side::Own).n;
+                let at = lay.cam.cell_center(Side::Own, c.coord) + on * 0.2;
+                m.own_marks.insert(c.coord, Mark { hit: true, born: now });
+                if self.realistic {
+                    self.fx3.explode_hit(at, on);
+                } else {
+                    self.fx.explosion(lay.cam.project(at), lay.cam.cell_px(at));
+                }
+            }
+        }
+        if any_hit {
+            m.shake = if hit_me { 1.0 } else if by_you { 0.6 } else { 0.35 };
+            self.audio.play(Sfx::Boom);
+        } else {
+            self.audio.play(Sfx::Splash);
+        }
+        self.audio.play(Sfx::Peg);
+        for s in &sunk {
+            let (owner, local) = (s.id / 8, s.id % 8);
+            let mine = owner == you;
+            let side = if mine { Side::Own } else { Side::Enemy };
+            m.sunk_at.insert((!mine, if mine { local } else { s.id }), now);
+            for (i, c) in s.cells().into_iter().enumerate() {
+                let n = lay.cam.frame(side).n;
+                let at = lay.cam.cell_center(side, c) + n * 0.25;
+                if self.realistic {
+                    self.fx3.blasts.push(fx::Blast { pos: at, n, age: -0.3 - i as f32 * 0.38, life: 2.4, seed: i as f32 * 3.7 + s.id as f32, water: false });
+                    self.fx3.blasts.push(fx::Blast { pos: at, n, age: -2.4 - i as f32 * 0.3, life: 1.6, seed: i as f32 * 5.1, water: true });
+                }
+            }
+            if mine {
+                m.banner = Some((format!("Your {} was sunk!", s.kind.name()), now, rgb(255, 110, 100)));
+            } else {
+                m.enemy_sunk.push(*s);
+                let who = m.name_of(owner);
+                let text = if by_you { format!("{who}'s {} sunk!", s.kind.name()) } else { format!("{who} lost a {}", s.kind.name()) };
+                m.banner = Some((text, now, if by_you { rgb(120, 255, 160) } else { rgb(255, 220, 150) }));
+            }
+            self.audio.play(Sfx::Sink);
+        }
+        if sunk.is_empty() {
+            if hit_me {
+                let who = m.name_of(by);
+                m.banner = Some((if by_you { "Friendly fire!".to_string() } else { format!("{who} hit us!") }, now, rgb(255, 130, 100)));
+            } else if by_you {
+                m.banner = Some((if any_hit { "DIRECT HIT!" } else { "Splash... miss" }.into(), now, if any_hit { rgb(255, 200, 60) } else { rgb(190, 225, 255) }));
+            }
+        }
+    }
+
     // --------------------------------------------------------------- match
 
     fn layout(&self) -> Layout {
@@ -1159,7 +1507,7 @@ impl App {
     }
 
     fn bomb_at(p: &Proj, fleet: &[ShipView], cam: &Cam, u: f32) -> Vec3 {
-        let side = if p.by_you { Side::Enemy } else { Side::Own };
+        let side = p.side;
         let end = cam.cell_center(side, p.target) + cam.frame(side).n * 0.15;
         let (start, hmax) = if p.by_you {
             let s = p
@@ -1208,7 +1556,7 @@ impl App {
             0.12
         };
         let target = [
-            1.0 - enemy_hits as f32 / m.enemy_kinds.iter().map(|k| k.len() as f32).sum::<f32>().max(1.0),
+            m.enemy_hull(),
             1.0 - own_damage as f32 / m.kinds.iter().map(|k| k.len() as f32).sum::<f32>().max(1.0),
             if shots == 0 { 0.0 } else { enemy_hits as f32 / shots as f32 },
             ready,
@@ -1386,9 +1734,78 @@ impl App {
             }
         };
         match phase {
+            Phase::Waiting if self.m.as_ref().is_some_and(|m| m.arena()) => self.lobby(th),
             Phase::Waiting => self.waiting(th),
             Phase::Placement => self.placement(th),
             Phase::Battle | Phase::Over { .. } => self.battle(th),
+        }
+    }
+
+    /// An arena before the battle: who is aboard, which side, and the host's Start button.
+    fn lobby(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let inp = self.inp;
+        let mut leave = false;
+        let mut send: Option<ClientMsg> = None;
+        let Some(m) = self.m.as_ref() else { return };
+        let host = m.roster.iter().any(|e| e.slot == m.you && e.host);
+        let teams = m.rules.teams;
+        let seats = m.rules.players as usize;
+        text_c(&format!("Arena room  {}", m.code), w / 2.0, h * 0.075, 34.0 * k, th.text);
+        text_c("Share the code, or wait for captains in the server browser", w / 2.0, h * 0.075 + 28.0 * k, 18.0 * k, th.dim);
+        let pw = (w * 0.94).min(640.0 * k);
+        let x = (w - pw) / 2.0;
+        let rh = ((h * 0.56) / seats as f32).clamp(28.0, 52.0 * k);
+        let top = h * 0.16;
+        for i in 0..seats {
+            let y = top + i as f32 * (rh + 5.0);
+            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            match m.roster.iter().find(|e| e.slot as usize == i) {
+                Some(e) => {
+                    draw_circle(x + rh * 0.5, y + rh * 0.5, rh * 0.22, slot_col(i));
+                    let me = e.slot == m.you;
+                    let who = if me { "You".to_string() } else { m.name_of(e.slot) };
+                    let tag = if e.host { "  (host)" } else { "" };
+                    text_l(&format!("{who}{tag}"), x + rh * 0.95, y + rh * 0.5, (rh * 0.42).min(22.0 * k), if me { rgb(255, 230, 150) } else { WHITE });
+                    if teams > 0 {
+                        let r = Rect::new(x + pw - rh * 2.4, y + rh * 0.15, rh * 2.25, rh * 0.7);
+                        fill_round(r.x, r.y, r.w, r.h, 8.0, team_col(e.team));
+                        text_c(&format!("TEAM {}", (b'A' + e.team) as char), r.x + r.w / 2.0, r.y + r.h / 2.0, (r.h * 0.5).min(18.0 * k), WHITE);
+                    }
+                }
+                None => text_l("open seat", x + rh * 0.95, y + rh * 0.5, (rh * 0.4).min(20.0 * k), alpha(th.dim, 0.8)),
+            }
+        }
+        let bh = (h * 0.075).clamp(44.0, 58.0 * k);
+        let by = top + seats as f32 * (rh + 5.0) + 10.0;
+        let g = 10.0;
+        let bw = (pw - g * 2.0) / 3.0;
+        let mine = m.roster.iter().find(|e| e.slot == m.you).map(|e| e.team).unwrap_or(0);
+        let neutral = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        if teams > 0 && button(&inp, Rect::new(x, by, bw, bh), &format!("Team {}", (b'A' + mine) as char), true, &neutral, bh * 0.4) {
+            send = Some(ClientMsg::SetTeam { team: (mine + 1) % teams });
+        }
+        let ready = m.roster.len() >= 2 && (teams == 0 || m.roster.iter().map(|e| e.team).collect::<std::collections::HashSet<_>>().len() >= 2);
+        if host {
+            if button(&inp, Rect::new(x + bw + g, by, bw, bh), "Add bot", m.roster.len() < seats, &neutral, bh * 0.4) {
+                send = Some(ClientMsg::AddBot);
+            }
+            if button(&inp, Rect::new(x + 2.0 * (bw + g), by, bw, bh), "START", ready, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
+                send = Some(ClientMsg::StartGame);
+            }
+        } else {
+            text_l("Waiting for the host to start...", x + bw + g, by + bh * 0.5, (bh * 0.36).min(20.0 * k), th.text);
+        }
+        if button(&inp, Rect::new((w - 200.0 * k) / 2.0, by + bh + 12.0, 200.0 * k, bh), "Leave", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.42) {
+            leave = true;
+        }
+        if let Some(msg) = send {
+            self.audio.play(Sfx::Tap);
+            net::send(&msg);
+        }
+        if leave {
+            self.leave_match();
         }
     }
 
@@ -1569,7 +1986,7 @@ impl App {
                             if pid == id && cell_at(inp.pos) == Some(pc) {
                                 let flipped = por.flip();
                                 let o2 = ghost_origin(pc, flipped, len, 0, board);
-                                let (no, nor) = if can_place_at(&m_.kinds, &m_.placing, i, o2, flipped, board) { (o2, flipped) } else { (po, por) };
+                                let (no, nor) = if can_place_at(&m_.kinds, &m_.placing, i, o2, flipped, board, m_.zone) { (o2, flipped) } else { (po, por) };
                                 m_.placing[i] = Some((no, nor));
                                 m_.last_orient = nor;
                                 m_.held = None;
@@ -1578,7 +1995,7 @@ impl App {
                         }
                         if !placed {
                             if let Some(o) = m_.ghost {
-                                if can_place_at(&m_.kinds, &m_.placing, i, o, or, board) {
+                                if can_place_at(&m_.kinds, &m_.placing, i, o, or, board, m_.zone) {
                                     m_.placing[i] = Some((o, or));
                                     m_.last_orient = or;
                                     m_.held = None;
@@ -1619,6 +2036,13 @@ impl App {
                 let o = fo.o;
                 let lift = if console { 0.12 } else { world3d::TILE_Y };
                 let fade = if locked { 0.85 } else { 1.0 };
+                if let Some((zx, zy, zw, zh)) = m_.zone {
+                    for y in zy..zy + zh {
+                        for x in zx..zx + zw {
+                            world3d::draw_tile(&mut mb, &fo, Coord::new(x, y), Color::new(0.2, 1.0, 0.45, 0.42), lift + 0.01);
+                        }
+                    }
+                }
                 for i in 0..count {
                     if let Some((org, or)) = m_.placing[i] {
                         mb.warp = Some(world3d::scaled(o));
@@ -1627,7 +2051,7 @@ impl App {
                     }
                 }
                 if let (Some((id, or)), Some(g), true) = (m_.held, m_.ghost, inp.down) {
-                    let ok = can_place_at(&m_.kinds, &m_.placing, id as usize, g, or, board);
+                    let ok = can_place_at(&m_.kinds, &m_.placing, id as usize, g, or, board, m_.zone);
                     let col = if ok { Color::new(0.3, 1.0, 0.5, 0.4) } else { Color::new(1.0, 0.3, 0.3, 0.45) };
                     let kind = m_.kinds[id as usize];
                     for c in ship_cells(kind, g, or) {
@@ -1709,8 +2133,14 @@ impl App {
                 do_edit = true;
             }
             if locked {
-                let msg = if m_.opp_ready { "Starting..." } else { "Waiting for your opponent to deploy..." };
-                text_c(msg, br.x + br.size / 2.0, br.y + br.size * 0.5, 24.0 * k, Color::new(1.0, 1.0, 1.0, 0.95));
+                let msg = if m_.opp_ready {
+                    "Starting...".to_string()
+                } else if m_.arena() {
+                    format!("Waiting for the others ({}/{} deployed)...", m_.roster.iter().filter(|e| e.ready).count(), m_.roster.len())
+                } else {
+                    "Waiting for your opponent to deploy...".to_string()
+                };
+                text_c(&msg, br.x + br.size / 2.0, br.y + br.size * 0.5, 24.0 * k, Color::new(1.0, 1.0, 1.0, 0.95));
             }
             if do_rotate && !locked {
                 if let Some((id, or)) = m_.held {
@@ -1718,7 +2148,11 @@ impl App {
                 }
             }
             if do_random {
-                let f = Fleet::scatter(&mut Rng::new(seed), &m_.kinds, board);
+                let mut rng = Rng::new(seed);
+                let f = match m_.zone {
+                    Some(zone) => Fleet::scatter_in(&mut rng, &m_.kinds, board, zone, &std::collections::HashSet::new()).unwrap_or_default(),
+                    None => Fleet::scatter(&mut rng, &m_.kinds, board),
+                };
                 for (i, s) in f.ships.iter().enumerate() {
                     m_.placing[i] = Some((s.origin, s.orient));
                 }
@@ -1899,10 +2333,14 @@ impl App {
         let mut mb = Mb::new();
         if console {
             if let Some(a) = self.assets.as_ref() {
-                let mut sunk = vec![false; m.enemy_kinds.len()];
-                for s in &m.enemy_sunk {
-                    if let Some(f) = sunk.get_mut(s.id as usize) {
-                        *f = true;
+                let mut sunk = vec![0.0f32; m.enemy_kinds.len()];
+                if m.arena() {
+                    sunk = m.foes_sunk();
+                } else {
+                    for s in &m.enemy_sunk {
+                        if let Some(f) = sunk.get_mut(s.id as usize) {
+                            *f = 1.0;
+                        }
                     }
                 }
                 console::draw_scene(&mut mb, cam, a, t, lit.0, lit.1, &sunk, self.detail, self.grid, &self.telemetry());
@@ -1955,6 +2393,19 @@ impl App {
                             world3d::draw_tile(&mut mb, &fr_own, c, Color::new(1.0, 0.8, 0.2, 0.35 * (1.0 - age / 3.0)), lift);
                         }
                     }
+                }
+            }
+        }
+        // on the shared sea your own and your teammates' ships sit under the aim, so mark them
+        if m.arena() && !over {
+            for v in m.fleet.iter().filter(|v| !v.is_sunk()) {
+                for c in v.cells() {
+                    world3d::draw_tile(&mut mb, &fr_en, c, Color::new(0.35, 0.65, 1.0, 0.32), lift);
+                }
+            }
+            for a in m.allies.iter().filter(|a| (a.damage.count_ones() as u8) < a.ship.kind.len()) {
+                for c in a.ship.cells() {
+                    world3d::draw_tile(&mut mb, &fr_en, c, Color::new(0.4, 1.0, 0.5, 0.26), lift);
                 }
             }
         }
@@ -2191,9 +2642,11 @@ impl App {
             let m = self.m.as_mut().unwrap();
             let rt = m.rules.realtime;
             let over = matches!(m.phase, Phase::Over { .. });
-            if over {
+            let queue_on = queue_on && m.rules.queue;
+            if over || !queue_on {
                 m.queue.clear();
             }
+            let spectating = m.arena() && !over && !m.fleet.is_empty() && m.fleet.iter().all(|v| v.is_sunk());
 
             // ---- top bar
             draw_rectangle(0.0, 0.0, w, lay.top_h, Color::new(0.0, 0.0, 0.0, 0.45));
@@ -2205,6 +2658,15 @@ impl App {
                 let start = m.fleet.iter().map(|v| v.fire_ready).min().unwrap_or(0);
                 let _ = start;
                 ("REAL-TIME · FIRE AT WILL".to_string(), rgb(255, 200, 80))
+            } else if spectating {
+                ("YOU'RE OUT - SPECTATING".to_string(), rgb(255, 200, 120))
+            } else if m.arena() {
+                let left = if m.deadline > srv_now { format!(" · {}s", (m.deadline - srv_now).div_ceil(1000)) } else { String::new() };
+                match m.turn_who {
+                    Some(t) if t == m.you => (format!("YOUR TURN{left}"), rgb(120, 255, 160)),
+                    Some(t) => (format!("{}'S TURN{left}", m.name_of(t).to_uppercase()), rgb(255, 190, 130)),
+                    None => ("GET READY".to_string(), th.text),
+                }
             } else if m.my_turn {
                 ("YOUR TURN".to_string(), rgb(120, 255, 160))
             } else {
@@ -2240,6 +2702,32 @@ impl App {
                     let mid = lay.top_h + size * 1.15;
                     fill_round(10.0, mid - size * 0.78, wide + 20.0, size * 1.56, size * 0.5, Color::new(0.0, 0.02, 0.06, 0.42 * a));
                     text_l(txt, 20.0, mid, size, alpha(mix_to_white(*col), 0.82 * a));
+                }
+            }
+
+            // ---- arena scoreboard: who is still afloat, and whose go it is
+            if m.arena() && !m.roster.is_empty() {
+                let size = (13.0 * k).clamp(11.0, 17.0);
+                let row = size * 1.55;
+                let y0 = lay.top_h + size * 3.1;
+                let teams = m.rules.teams > 0;
+                let pw = size * 12.5;
+                fill_round(8.0, y0 - size * 0.7, pw, row * m.roster.len() as f32 + size * 0.5, 8.0, Color::new(0.0, 0.02, 0.06, 0.4));
+                for (i, e) in m.roster.iter().enumerate() {
+                    let y = y0 + i as f32 * row;
+                    let col = if teams { team_col(e.team) } else { slot_col(e.slot as usize) };
+                    let fade = if e.alive { 1.0 } else { 0.4 };
+                    if m.turn_who == Some(e.slot) && !over && e.alive {
+                        draw_rectangle(10.0, y - row * 0.45, pw - 4.0, row * 0.9, Color::new(1.0, 1.0, 1.0, 0.13));
+                    }
+                    draw_circle(8.0 + size * 0.85, y, size * 0.34, alpha(col, fade));
+                    let name = m.name_of(e.slot);
+                    text_l(&name, 8.0 + size * 1.6, y, size, alpha(if e.slot == m.you { rgb(255, 230, 150) } else { WHITE }, fade));
+                    if e.alive {
+                        pips(8.0 + size * 8.2, y - size * 0.3, e.ships.min(6), size * 0.55, true);
+                    } else {
+                        text_l("out", 8.0 + size * 8.2, y, size * 0.9, alpha(th.dim, 0.8));
+                    }
                 }
             }
 
@@ -2560,6 +3048,10 @@ impl App {
                         if direct { "Tap enemy waters to fire!".to_string() } else { "Tap enemy waters to aim, then FIRE!".to_string() }
                     } else if queue_on {
                         format!("Click to queue shots, right click cancels ({}/2)", m.queue.len())
+                    } else if spectating {
+                        "You are out - enjoy the show".to_string()
+                    } else if let (true, Some(t)) = (m.arena(), m.turn_who) {
+                        format!("{} is aiming", m.name_of(t))
                     } else {
                         "Hold fire — enemy is aiming".to_string()
                     };
@@ -2626,10 +3118,15 @@ fn ghost_origin(c: Coord, or: Orient, len: i8, grab: i8, board: i8) -> Coord {
     }
 }
 
-fn can_place_at(kinds: &[ShipKind], placing: &[Option<(Coord, Orient)>], id: usize, o: Coord, or: Orient, board: i8) -> bool {
+fn can_place_at(kinds: &[ShipKind], placing: &[Option<(Coord, Orient)>], id: usize, o: Coord, or: Orient, board: i8, zone: Option<(i8, i8, i8, i8)>) -> bool {
     let cells = ship_cells(kinds[id], o, or);
     if cells.iter().any(|c| !c.on(board)) {
         return false;
+    }
+    if let Some((zx, zy, zw, zh)) = zone {
+        if cells.iter().any(|c| c.x < zx || c.x >= zx + zw || c.y < zy || c.y >= zy + zh) {
+            return false;
+        }
     }
     placing.iter().enumerate().all(|(j, p)| match p {
         Some((po, por)) if j != id => {

@@ -11,7 +11,7 @@ use axum::{
     routing::get,
     Router,
 };
-use battleship_core::{ClientMsg, Phase, RoomInfo, Rng, ServerMsg, ServerPacket, Session};
+use battleship_core::{ClientMsg, Game, Phase, RoomInfo, Rng, ServerMsg, ServerPacket};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -28,8 +28,9 @@ const MAX_MSG_BYTES: usize = 4096;
 const MAX_ROOMS: usize = 5_000;
 
 struct Room {
-    session: Session,
-    tx: [Option<UnboundedSender<String>>; 2],
+    session: Game,
+    /// One connection per seat (two for a duel, up to eight in an arena).
+    tx: Vec<Option<UnboundedSender<String>>>,
     idle_since: Option<Instant>,
     opened: Instant,
 }
@@ -107,8 +108,13 @@ async fn connection(socket: WebSocket, app: App) {
                 let mut open: Vec<RoomInfo> = lobby
                     .rooms
                     .values()
-                    .filter(|r| r.session.phase() == Phase::Waiting && r.session.human_count() == 1)
-                    .map(|r| RoomInfo { code: r.session.code.clone(), rules: r.session.rules, waiting: r.opened.elapsed().as_secs() as u32 })
+                    .filter(|r| r.session.open())
+                    .map(|r| RoomInfo {
+                        code: r.session.code().to_string(),
+                        rules: r.session.rules(),
+                        joined: r.session.player_count() as u8,
+                        waiting: r.opened.elapsed().as_secs() as u32,
+                    })
                     .collect();
                 open.sort_by_key(|r| r.waiting);
                 open.truncate(40);
@@ -128,7 +134,7 @@ async fn connection(socket: WebSocket, app: App) {
                     }
                 };
                 let seed = lobby.rng.next_u64();
-                let mut session = Session::new(code.clone(), rules.sanitized(), seed);
+                let mut session = Game::new(code.clone(), rules, seed);
                 let mut room_outs = vec![];
                 match session.add_player(false, now) {
                     Ok((_, outs)) => room_outs.extend(outs),
@@ -137,12 +143,14 @@ async fn connection(socket: WebSocket, app: App) {
                         continue;
                     }
                 }
-                if vs_bot {
+                if vs_bot && session.seats() == 2 {
                     if let Ok((_, outs)) = session.add_player(true, now) {
                         room_outs.extend(outs);
                     }
                 }
-                let room = Room { session, tx: [Some(tx.clone()), None], idle_since: None, opened: Instant::now() };
+                let mut seats = vec![None; session.seats()];
+                seats[0] = Some(tx.clone());
+                let room = Room { session, tx: seats, idle_since: None, opened: Instant::now() };
                 deliver(&room, now, room_outs);
                 lobby.rooms.insert(code.clone(), room);
                 seat = Some((code, 0));

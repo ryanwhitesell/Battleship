@@ -124,6 +124,50 @@ impl Fleet {
         }
     }
 
+    /// Scatters `kinds` inside `zone` (x, y, w, h) without touching `taken`. Falls back to
+    /// stacking ships in rows, which always works for the zones arenas hand out.
+    pub fn scatter_in(rng: &mut Rng, kinds: &[ShipKind], board: i8, zone: (i8, i8, i8, i8), taken: &std::collections::HashSet<Coord>) -> Option<Fleet> {
+        let inside = |c: Coord| c.on(board) && c.x >= zone.0 && c.x < zone.0 + zone.2 && c.y >= zone.1 && c.y < zone.1 + zone.3;
+        for _ in 0..80 {
+            let mut ships: Vec<Ship> = Vec::with_capacity(kinds.len());
+            for &kind in kinds {
+                let mut placed = false;
+                for _ in 0..200 {
+                    let orient = if rng.chance(0.5) { Orient::H } else { Orient::V };
+                    let origin = Coord::new(zone.0 + rng.range(zone.2 as u64) as i8, zone.1 + rng.range(zone.3 as u64) as i8);
+                    let probe = Ship::new(kind, origin, orient);
+                    if probe.cells().iter().all(|&c| inside(c) && !taken.contains(&c) && ships.iter().all(|s| s.segment_at(c).is_none())) {
+                        ships.push(probe);
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    break;
+                }
+            }
+            if ships.len() == kinds.len() {
+                return Some(Fleet { ships, board });
+            }
+        }
+        // rows, left to right, top to bottom
+        let mut ships: Vec<Ship> = Vec::with_capacity(kinds.len());
+        let (mut x, mut y) = (zone.0, zone.1);
+        for &kind in kinds {
+            if x + kind.len() as i8 > zone.0 + zone.2 {
+                x = zone.0;
+                y += 1;
+            }
+            let probe = Ship::new(kind, Coord::new(x, y), Orient::H);
+            if !probe.cells().iter().all(|&c| inside(c) && !taken.contains(&c)) {
+                return None;
+            }
+            x += kind.len() as i8;
+            ships.push(probe);
+        }
+        Some(Fleet { ships, board })
+    }
+
     pub fn random(rng: &mut Rng, rules: &RuleSet) -> Fleet {
         let kinds = Fleet::random_kinds(rng, rules);
         Fleet::scatter(rng, &kinds, rules.board)

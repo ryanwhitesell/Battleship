@@ -178,6 +178,7 @@ impl Session {
             ClientMsg::Move { ship, action } => self.mv(from, ship, action, now),
             ClientMsg::Ping { target } => self.ping(from, target, now),
             ClientMsg::Leave => vec![],
+            ClientMsg::StartGame | ClientMsg::AddBot | ClientMsg::SetTeam { .. } => err(from, "that only applies to arena games"),
             ClientMsg::CreateRoom { .. } | ClientMsg::JoinRoom { .. } | ClientMsg::ListRooms => err(from, "already in a room"),
         }
     }

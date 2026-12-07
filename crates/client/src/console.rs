@@ -247,7 +247,7 @@ fn tex_quad(mb: &mut Mb, id: u32, tex: &Texture2D, p: [Vec3; 4], n: Vec3, uv0: V
 // ------------------------------------------------------------------ the scene
 
 /// Everything static-ish: room, case, lid, console, bins and trays. Call once per frame.
-pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>, sunk: &[bool], detail: bool, grid: bool, tel: &Telemetry) {
+pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>, sunk: &[f32], detail: bool, grid: bool, tel: &Telemetry) {
 
     crate::table::draw(mb, cam, a, t);
 
@@ -761,7 +761,7 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
     }
 }
 
-fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: &[bool], cam: &Cam, detail: bool, grid: bool, lit_row: Option<usize>, lit_col: Option<usize>) {
+fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: &[f32], cam: &Cam, detail: bool, grid: bool, lit_row: Option<usize>, lit_col: Option<usize>) {
     let h = lid_hinge();
     let up = lid_up();
     let n = vec3(0.0, LID_TILT.sin(), LID_TILT.cos());
@@ -821,7 +821,8 @@ fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: &[bool], cam: &Cam, detail: b
         for k in 0..kind.len() as usize {
             let (px, py) = crate::paint::fleet_lamp(count, i, k);
             let pos = lp(6.4 + px / 100.0, 13.0 - py / 100.0, 0.08);
-            let on = sunk.get(i).copied().unwrap_or(false);
+            // a lamp per square of the class; with several foes they light in proportion to how many have lost it
+            let on = (k as f32) < sunk.get(i).copied().unwrap_or(0.0) * kind.len() as f32 - 1e-3;
             let col = if on { rgb(255, 60, 40) } else { rgb(70, 18, 16) };
             mb.lathe(pos, n, &[(0.0, 0.14), (0.05, 0.14), (0.09, 0.1)], 12, &|_, _| col, if on { 0.8 } else { 0.0 });
             if on {
