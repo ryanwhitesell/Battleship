@@ -292,6 +292,8 @@ pub struct App {
     arena: RuleSet,
     /// Playing an arena against the computer: bots still to seat when the room opens.
     fill_bots: Option<u8>,
+    /// In-game menu: 0 closed, 1 menu, 2 "leave the battle?".
+    pause: u8,
     rmb_down: Option<Vec2>,
     /// A right click that wasn't a camera drag, this frame.
     right_click: Option<Vec2>,
@@ -374,6 +376,7 @@ impl App {
             custom: RuleSet::for_mode(Mode::Custom),
             arena: RuleSet::for_mode(Mode::Arena),
             fill_bots: None,
+            pause: 0,
             rmb_down: None,
             right_click: None,
             conn_active: false,
@@ -567,22 +570,34 @@ impl App {
         let k = ui_k();
         self.run_deco();
         self.title(th, h * 0.17);
-        let bw = (w * 0.8).min(440.0 * k);
-        let bh = (h * 0.082).clamp(50.0, 78.0 * k);
-        let gap = bh * 0.28;
-        let mut y = h * 0.34;
-        let style = self.btn_style(th);
+        let bw = (w * 0.88).min(500.0 * k);
+        let items = [
+            ("Play vs Computer", "Solo battle, any ruleset", rgb(60, 150, 220)),
+            ("Host a Room", "Friends join with a code", rgb(70, 190, 120)),
+            ("Join a Room", "Browse open games", rgb(235, 170, 60)),
+            ("Backgrounds", "Pick the sea and sky", rgb(170, 120, 230)),
+            ("Settings", "Board, sound and graphics", rgb(150, 160, 176)),
+        ];
+        let gap = (h * 0.014).max(8.0);
+        let bh = ((h * 0.6 - gap * 4.0) / 5.0).clamp(48.0, 82.0 * k);
+        let mut y = h * 0.33;
         let x = (w - bw) / 2.0;
         let mut next = None;
-        for (i, label) in ["Play vs Computer", "Host a Room", "Join a Room", "Backgrounds"].iter().enumerate() {
-            if button(&self.inp, Rect::new(x, y, bw, bh), label, true, &style, bh * 0.42) {
+        for (i, (title, sub, accent)) in items.iter().enumerate() {
+            let r = Rect::new(x, y, bw, bh);
+            let hot = self.inp.down && r.contains(self.inp.press_pos) && r.contains(self.inp.pos);
+            panel(r.x, r.y, r.w, r.h, bh * 0.26);
+            if hot {
+                fill_round(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, bh * 0.26, Color::new(1.0, 1.0, 1.0, 0.10));
+            }
+            fill_round(r.x + 10.0, r.y + bh * 0.2, 5.0, bh * 0.6, 2.5, *accent);
+            text_l(title, r.x + 30.0, r.y + bh * 0.37, (bh * 0.34).min(26.0 * k), WHITE);
+            text_l(sub, r.x + 30.0, r.y + bh * 0.7, (bh * 0.22).min(17.0 * k), alpha(th.dim, 0.95));
+            text_c(">", r.x + r.w - bh * 0.5, r.y + bh * 0.5, bh * 0.4, alpha(*accent, 0.95));
+            if self.inp.tapped_in(r) {
                 next = Some(i);
             }
             y += bh + gap;
-        }
-        if button(&self.inp, Rect::new(x, y, bw, bh), "Settings", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.38) {
-            self.audio.play(Sfx::Tap);
-            self.scene = Scene::Settings;
         }
         match next {
             Some(0) => {
@@ -605,6 +620,10 @@ impl App {
             Some(3) => {
                 self.audio.play(Sfx::Tap);
                 self.scene = Scene::Backgrounds;
+            }
+            Some(4) => {
+                self.audio.play(Sfx::Tap);
+                self.scene = Scene::Settings;
             }
             _ => {}
         }
@@ -633,7 +652,7 @@ impl App {
         for (i, (name, desc, on, t_on, t_off)) in rows.iter().enumerate() {
             let (x, row) = if two { (left + (i / 5) as f32 * (w + gap), i % 5) } else { (left, i) };
             y = y0 + row as f32 * (row_h + 7.0 * k);
-            fill_round(x, y, w, row_h, 12.0, Color::new(0.0, 0.0, 0.0, 0.34));
+            panel(x, y, w, row_h, 12.0);
             text_l(name, x + 16.0 * k, y + row_h * 0.34, (row_h * 0.36).min(26.0 * k), th.text);
             let bw = (w * 0.26).max(90.0);
             let mut small = (row_h * 0.22).clamp(10.0, 16.0 * k);
@@ -646,50 +665,55 @@ impl App {
             let r = Rect::new(x + w - bw - 12.0 * k, y + row_h * 0.15, bw, row_h * 0.7);
             let fill = if *on { rgb(30, 140, 80) } else { rgb(90, 96, 108) };
             if button(&inp, r, if *on { t_on } else { t_off }, true, &Btn { fill, text: WHITE }, r.h * 0.42) {
-                self.audio.play(Sfx::Tap);
-                match i {
-                    0 => {
-                        self.console = !self.console;
-                        net::store_set(net::KEY_BOARD, self.console as i32);
-                    }
-                    1 => {
-                        let v = !self.audio.enabled;
-                        self.audio.set_enabled(v);
-                        net::store_set(net::KEY_SOUND, v as i32);
-                    }
-                    2 => {
-                        self.grid = !self.grid;
-                        net::store_set(net::KEY_GRID, self.grid as i32);
-                    }
-                    3 => {
-                        self.realistic = !self.realistic;
-                        net::store_set(net::KEY_COMIC, (!self.realistic) as i32);
-                    }
-                    4 => {
-                        self.direct = !self.direct;
-                        net::store_set(net::KEY_DIRECT, self.direct as i32);
-                    }
-                    5 => {
-                        self.queueing = !self.queueing;
-                        net::store_set(net::KEY_QUEUE, self.queueing as i32);
-                    }
-                    6 => {
-                        self.detail = !self.detail;
-                        net::store_set(net::KEY_DETAIL, self.detail as i32);
-                    }
-                    8 => {
-                        scheme::set_ship(scheme::ship() + 1);
-                        net::store_set(net::KEY_SKIN, scheme::ship() as i32);
-                    }
-                    _ => {
-                        scheme::set(scheme::get() + 1);
-                        net::store_set(net::KEY_SCHEME, scheme::get() as i32);
-                        self.repaint = true;
-                    }
-                }
+                self.toggle_setting(i);
             }
                     }
         y
+    }
+
+    /// Flips one row of the settings list (same indexes as `settings_rows`).
+    fn toggle_setting(&mut self, i: usize) {
+        self.audio.play(Sfx::Tap);
+        match i {
+            0 => {
+                self.console = !self.console;
+                net::store_set(net::KEY_BOARD, self.console as i32);
+            }
+            1 => {
+                let v = !self.audio.enabled;
+                self.audio.set_enabled(v);
+                net::store_set(net::KEY_SOUND, v as i32);
+            }
+            2 => {
+                self.grid = !self.grid;
+                net::store_set(net::KEY_GRID, self.grid as i32);
+            }
+            3 => {
+                self.realistic = !self.realistic;
+                net::store_set(net::KEY_COMIC, (!self.realistic) as i32);
+            }
+            4 => {
+                self.direct = !self.direct;
+                net::store_set(net::KEY_DIRECT, self.direct as i32);
+            }
+            5 => {
+                self.queueing = !self.queueing;
+                net::store_set(net::KEY_QUEUE, self.queueing as i32);
+            }
+            6 => {
+                self.detail = !self.detail;
+                net::store_set(net::KEY_DETAIL, self.detail as i32);
+            }
+            8 => {
+                scheme::set_ship(scheme::ship() + 1);
+                net::store_set(net::KEY_SKIN, scheme::ship() as i32);
+            }
+            _ => {
+                scheme::set(scheme::get() + 1);
+                net::store_set(net::KEY_SCHEME, scheme::get() as i32);
+                self.repaint = true;
+            }
+        }
     }
 
     fn settings_scene(&mut self, th: &Theme) {
@@ -757,8 +781,10 @@ impl App {
             let r = if portrait { Rect::new(m, y0 + i as f32 * (ch + m), cw, ch) } else { Rect::new(m + i as f32 * (cw + m), y0, cw, ch) };
             let hot = self.inp.down && r.contains(self.inp.press_pos) && r.contains(self.inp.pos);
             let base = [rgb(36, 84, 130), rgb(170, 110, 30), rgb(60, 100, 70), rgb(150, 50, 40), rgb(92, 62, 130), rgb(24, 112, 116)][i];
-            fill_round(r.x, r.y + 4.0, r.w, r.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.35));
+            fill_round(r.x, r.y + 5.0, r.w, r.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.3));
+            fill_round(r.x - 1.5, r.y - 1.5, r.w + 3.0, r.h + 3.0, 17.5, Color::new(1.0, 1.0, 1.0, 0.30));
             fill_round(r.x, r.y, r.w, r.h, 16.0, if hot { lerp_c(base, BLACK, 0.3) } else { base });
+            fill_round(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h * 0.3, 13.0, Color::new(1.0, 1.0, 1.0, 0.09));
             let title = (r.w * 0.2).min(r.h * 0.3).min(30.0 * k);
             text_c(mode.name(), r.x + r.w / 2.0, r.y + r.h * if portrait { 0.28 } else { 0.16 }, title, WHITE);
             let small = if portrait { (r.h * 0.19).min(18.0 * k) } else { (r.w * 0.1).min(19.0 * k) };
@@ -810,7 +836,7 @@ impl App {
         let mut step: Option<(usize, i32)> = None;
         for (i, (name, value)) in rows.iter().enumerate() {
             let y = h * 0.14 + i as f32 * (rh + 6.0);
-            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.42));
+            panel(x, y, pw, rh, 10.0);
             text_l(name, x + 14.0, y + rh * 0.5, (rh * 0.4).min(22.0 * k), th.text);
             let bs = rh - 10.0;
             let minus = Rect::new(x + pw * 0.46, y + 5.0, bs, bs);
@@ -890,7 +916,7 @@ impl App {
             let (col, row) = (i / per, i % per);
             let x = x0 + col as f32 * (cw + 14.0);
             let y = h * 0.16 + row as f32 * (rh + 6.0);
-            fill_round(x, y, cw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.42));
+            panel(x, y, cw, rh, 10.0);
             text_l(name, x + 12.0, y + rh * 0.5, (rh * 0.38).min(21.0 * k), th.text);
             let bs = rh - 10.0;
             let minus = Rect::new(x + cw * 0.5, y + 5.0, bs, bs);
@@ -988,7 +1014,7 @@ impl App {
         }
         for (i, room) in self.rooms.iter().take(fit).enumerate() {
             let y = h * 0.16 + i as f32 * (rh + 8.0);
-            fill_round(x, y, pw, rh, 12.0, Color::new(0.0, 0.0, 0.0, 0.5));
+            panel(x, y, pw, rh, 12.0);
             let r = room.rules;
             text_l(&format!("{}  {}", r.mode.name(), room.code), x + 14.0, y + rh * 0.32, (rh * 0.34).min(24.0 * k), WHITE);
             let mut tags = vec![format!("{0}x{0}", r.board), if r.realtime { "real time".into() } else { "turns".into() }];
@@ -1717,6 +1743,164 @@ impl App {
         }
     }
 
+    /// Current value of settings row `i`, as the button should read.
+    fn setting_label(&self, i: usize) -> String {
+        let on = |b: bool, t: &str, f: &str| if b { t.to_string() } else { f.to_string() };
+        match i {
+            0 => on(self.console, "Console", "Open sea"),
+            1 => on(self.audio.enabled, "On", "Off"),
+            2 => on(self.grid, "On", "Off"),
+            3 => on(self.realistic, "Realistic", "Comic"),
+            4 => on(self.direct, "On", "Off"),
+            5 => on(self.queueing, "On", "Off"),
+            6 => on(self.detail, "High", "Low"),
+            7 => scheme::name().to_string(),
+            8 => scheme::SHIP_SKINS[scheme::ship()].to_string(),
+            _ => self.view.label().to_string(),
+        }
+    }
+
+    /// The small in-game menu: Resume, Display, Sound & Controls, Leave. Escape (or the menu
+    /// button) opens it; Escape steps back one page. Drawn over whatever the match is showing.
+    ///
+    /// Pages in `self.pause`: 1 menu, 2 leave?, 3 display, 4 sound and controls.
+    fn pause_overlay(&mut self, th: &Theme, phase: Phase) {
+        if self.pause == 0 || self.m.is_none() || self.settings_open {
+            return;
+        }
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let inp = self.inp;
+        let over = matches!(phase, Phase::Over { .. });
+        let waiting = phase == Phase::Waiting;
+        let live = self.m.as_ref().is_some_and(|m| m.rules.realtime || m.arena());
+        draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.02, 0.06, 0.66));
+        let pw = (w * 0.9).min(440.0 * k);
+        let bh = (h * 0.07).clamp(40.0, 54.0 * k);
+        let g = bh * 0.2;
+        let neutral = Btn { fill: rgb(48, 74, 110), text: WHITE };
+        let page = self.pause;
+        let mut next = page;
+        let mut leave = false;
+        let mut flip: Option<usize> = None;
+        let mut cycle = false;
+
+        // title row with a close button in the corner
+        let title = match page {
+            3 => "DISPLAY",
+            4 => "SOUND & CONTROLS",
+            2 => "LEAVE?",
+            _ => "MENU",
+        };
+        let rows_n = match page {
+            1 => 4,
+            3 => 7,
+            4 => 3,
+            _ => 0,
+        };
+        let ph = match page {
+            2 => bh * 1.2 + g * 3.0 + 116.0 * k,
+            _ => 58.0 * k + (rows_n as f32 + if page == 1 { 0.0 } else { 1.0 }) * (bh + g) + g * 2.0,
+        };
+        let (x, y) = ((w - pw) / 2.0, ((h - ph) / 2.0).max(8.0));
+        panel(x, y, pw, ph, 18.0);
+        text_c(title, w / 2.0, y + 30.0 * k, 26.0 * k, th.text);
+        let xs = 34.0 * k;
+        let xr = Rect::new(x + pw - xs - 10.0, y + 12.0 * k, xs, xs);
+        if button(&inp, xr, "x", true, &Btn { fill: rgb(70, 80, 96), text: WHITE }, xs * 0.55) {
+            next = 0;
+        }
+        let top = y + 56.0 * k;
+        let rect = |i: f32| Rect::new(x + g * 1.5, top + g + i * (bh + g), pw - g * 3.0, bh);
+
+        match page {
+            1 => {
+                if button(&inp, rect(0.0), "Resume", true, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.42) {
+                    next = 0;
+                }
+                if button(&inp, rect(1.0), "Display", true, &neutral, bh * 0.4) {
+                    next = 3;
+                }
+                if button(&inp, rect(2.0), "Sound & Controls", true, &neutral, bh * 0.4) {
+                    next = 4;
+                }
+                let name = if over || waiting { "Leave" } else { "Leave battle" };
+                if button(&inp, rect(3.0), name, true, &Btn { fill: rgb(150, 56, 46), text: WHITE }, bh * 0.42) {
+                    if over || waiting {
+                        leave = true;
+                    } else {
+                        next = 2;
+                    }
+                }
+                if live && !over && !waiting {
+                    text_c("The battle goes on while this is open", w / 2.0, y + ph + 20.0 * k, 17.0 * k, alpha(th.dim, 0.95));
+                }
+            }
+            3 | 4 => {
+                // (label, settings index; 9 is the camera view)
+                let list: &[(&str, usize)] = if page == 3 {
+                    &[("Board", 0), ("View", 9), ("Graphics", 6), ("Grid lines", 2), ("Missiles", 3), ("Board skin", 7), ("Ship skin", 8)]
+                } else {
+                    &[("Sound", 1), ("Direct fire", 4), ("Shot queue", 5)]
+                };
+                for (n, (name, idx)) in list.iter().enumerate() {
+                    let r = rect(n as f32);
+                    text_l(name, r.x + 6.0, r.y + r.h * 0.5, (bh * 0.4).min(21.0 * k), th.text);
+                    let br = Rect::new(r.x + r.w * 0.42, r.y, r.w * 0.58, r.h);
+                    let label = self.setting_label(*idx);
+                    let toggle = !matches!(idx, 7 | 8 | 9);
+                    let on = match idx {
+                        0 => self.console,
+                        1 => self.audio.enabled,
+                        2 => self.grid,
+                        3 => self.realistic,
+                        4 => self.direct,
+                        5 => self.queueing,
+                        6 => self.detail,
+                        _ => true,
+                    };
+                    let fill = if toggle && !on { rgb(90, 96, 108) } else if toggle { rgb(30, 130, 90) } else { rgb(48, 74, 110) };
+                    if button(&inp, br, &label, true, &Btn { fill, text: WHITE }, bh * 0.38) {
+                        if *idx == 9 {
+                            cycle = true;
+                        } else {
+                            flip = Some(*idx);
+                        }
+                    }
+                }
+                if button(&inp, rect(list.len() as f32), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.4) {
+                    next = 1;
+                }
+            }
+            _ => {
+                let arena = self.m.as_ref().is_some_and(|m| m.arena());
+                let warn = if phase == Phase::Battle && arena { "Your fleet is lost and the others carry on." } else if phase == Phase::Battle { "You forfeit this match." } else { "Your deployment will be lost." };
+                wrap_text(warn, x + pw * 0.08, y + 74.0 * k, pw * 0.84, 19.0 * k, alpha(th.dim, 0.95));
+                let by = y + ph - bh * 1.2 - g * 1.5;
+                let bw = (pw - g * 4.5) / 2.0;
+                if button(&inp, Rect::new(x + g * 1.5, by, bw, bh * 1.2), "Stay", true, &Btn { fill: rgb(30, 140, 80), text: WHITE }, bh * 0.45) {
+                    next = 0;
+                }
+                if button(&inp, Rect::new(x + g * 3.0 + bw, by, bw, bh * 1.2), "Leave", true, &Btn { fill: rgb(150, 56, 46), text: WHITE }, bh * 0.45) {
+                    leave = true;
+                }
+            }
+        }
+        self.pause = next;
+        if let Some(i) = flip {
+            self.toggle_setting(i);
+        }
+        if cycle {
+            self.view_prev = self.view;
+            self.view = self.view.next();
+            self.view_t0 = self.time;
+        }
+        if leave {
+            self.pause = 0;
+            self.leave_match();
+        }
+    }
+
     fn leave_match(&mut self) {
         net::send(&ClientMsg::Leave);
         net::close();
@@ -1733,12 +1917,26 @@ impl App {
                 return;
             }
         };
+        if is_key_pressed(KeyCode::Escape) && !self.settings_open {
+            // opens the menu; inside it, steps back a page and finally closes it
+            self.pause = match self.pause {
+                0 => 1,
+                3 | 4 | 2 => 1,
+                _ => 0,
+            };
+        }
+        let real = self.inp;
+        if self.pause != 0 {
+            self.inp = Input::default();
+        }
         match phase {
             Phase::Waiting if self.m.as_ref().is_some_and(|m| m.arena()) => self.lobby(th),
             Phase::Waiting => self.waiting(th),
             Phase::Placement => self.placement(th),
             Phase::Battle | Phase::Over { .. } => self.battle(th),
         }
+        self.inp = real;
+        self.pause_overlay(th, phase);
     }
 
     /// An arena before the battle: who is aboard, which side, and the host's Start button.
@@ -1760,7 +1958,7 @@ impl App {
         let top = h * 0.16;
         for i in 0..seats {
             let y = top + i as f32 * (rh + 5.0);
-            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            panel(x, y, pw, rh, 10.0);
             match m.roster.iter().find(|e| e.slot as usize == i) {
                 Some(e) => {
                     draw_circle(x + rh * 0.5, y + rh * 0.5, rh * 0.22, slot_col(i));
@@ -1854,7 +2052,7 @@ impl App {
         let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
         for (i, kind) in ShipKind::CATALOG.iter().enumerate() {
             let y = h * 0.165 + i as f32 * (rh + 6.0);
-            fill_round(x, y, pw, rh, 10.0, Color::new(0.0, 0.0, 0.0, 0.55));
+            panel(x, y, pw, rh, 10.0);
             text_l(kind.name(), x + 12.0, y + rh * 0.34, (rh * 0.4).min(22.0 * k), WHITE);
             let note = if rules.specials { format!("{} pts · {}", kind.cost(), kind.weapon().name()) } else { format!("{} pts", kind.cost()) };
             text_l(&note, x + 12.0, y + rh * 0.75, (rh * 0.27).min(15.0 * k), th.dim);
@@ -2185,7 +2383,7 @@ impl App {
             self.view_controls(br.x + br.size, br.y + br.size * 1.07 - bs - 4.0, bs);
         }
         if do_leave {
-            self.leave_match();
+            self.pause = 2;
         }
     }
 
@@ -2633,6 +2831,7 @@ impl App {
         let mut toggle_sound = false;
         let mut cycle_view = false;
         let mut open_settings = false;
+        let mut open_menu = false;
         let mut toast_msg: Option<&'static str> = None;
         let (queue_on, direct, multi, ctrl) = (self.queueing, self.direct, self.multi_touch, self.ctrl_rect);
         let right_click = self.right_click;
@@ -2649,9 +2848,12 @@ impl App {
             let spectating = m.arena() && !over && !m.fleet.is_empty() && m.fleet.iter().all(|v| v.is_sunk());
 
             // ---- top bar
-            draw_rectangle(0.0, 0.0, w, lay.top_h, Color::new(0.0, 0.0, 0.0, 0.45));
+            grad_v(0.0, 0.0, w, lay.top_h * 1.1, Color::new(0.0, 0.02, 0.06, 0.62), Color::new(0.0, 0.02, 0.06, 0.0));
             let mode_txt = format!("{} · {}", m.rules.mode.name(), m.code);
-            text_l(&mode_txt, 14.0 * k, lay.top_h * 0.5, (lay.top_h * 0.38).min(24.0 * k), th.dim);
+            let chip = (lay.top_h * 0.34).min(21.0 * k);
+            let cw = measure(&mode_txt, chip).width + 24.0;
+            panel(10.0, lay.top_h * 0.5 - chip * 0.95, cw, chip * 1.9, chip * 0.95);
+            text_l(&mode_txt, 22.0, lay.top_h * 0.5, chip, th.dim);
             let (status, scol) = if over {
                 ("BATTLE OVER".to_string(), th.text)
             } else if rt {
@@ -2672,25 +2874,27 @@ impl App {
             } else {
                 ("ENEMY'S TURN".to_string(), rgb(255, 150, 120))
             };
-            text_c(&status, w / 2.0, lay.top_h * 0.5, (lay.top_h * 0.46).min(30.0 * k), scol);
+            // the status sits in a pill with a dot in its colour, so it reads at a glance without shouting
+            let ssz = (lay.top_h * 0.4).min(24.0 * k);
+            let sw = measure(&status, ssz).width + ssz * 2.6;
+            let sx = (w - sw) / 2.0;
+            panel(sx, lay.top_h * 0.5 - ssz * 1.0, sw, ssz * 2.0, ssz);
+            draw_circle(sx + ssz * 0.95, lay.top_h * 0.5, ssz * 0.28, scol);
+            text_l(&status, sx + ssz * 1.6, lay.top_h * 0.5, ssz, scol);
             let bsz = lay.top_h * 0.78;
-            let r_exit = Rect::new(w - bsz - 8.0, (lay.top_h - bsz) / 2.0, bsz, bsz);
-            let r_snd = Rect::new(r_exit.x - bsz - 8.0, r_exit.y, bsz, bsz);
-            if button(&inp, r_snd, "", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bsz * 0.5) {
+            let r_menu = Rect::new(w - bsz - 8.0, (lay.top_h - bsz) / 2.0, bsz, bsz);
+            let r_snd = Rect::new(r_menu.x - bsz - 8.0, r_menu.y, bsz, bsz);
+            let r_view = Rect::new(r_snd.x - bsz - 8.0, r_menu.y, bsz, bsz);
+            if icon_button(&inp, r_snd, Icon::Sound(self.audio.enabled), false) {
                 toggle_sound = true;
             }
-            draw_speaker(r_snd, self.audio.enabled);
-            let r_view = Rect::new(r_snd.x - bsz * 2.2 - 8.0, r_snd.y, bsz * 2.2, bsz);
-            if button(&inp, r_view, self.view.label(), true, &Btn { fill: rgb(40, 100, 150), text: WHITE }, bsz * 0.4) {
+            if icon_button(&inp, r_view, Icon::View, false) {
                 cycle_view = true;
             }
-            let r_set = Rect::new(r_view.x - bsz * 1.6 - 8.0, r_snd.y, bsz * 1.6, bsz);
-            if button(&inp, r_set, "SET", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bsz * 0.4) {
-                open_settings = true;
+            if icon_button(&inp, r_menu, Icon::Menu, false) {
+                open_menu = true;
             }
-            if button(&inp, r_exit, "X", true, &Btn { fill: rgb(130, 60, 50), text: WHITE }, bsz * 0.5) {
-                leave = true;
-            }
+            let _ = (&mut leave, &mut open_settings);
 
             // ---- event note: a small quiet line tucked under the top bar, out of the way of the boards
             if let Some((txt, t0, col)) = &m.banner {
@@ -2794,7 +2998,7 @@ impl App {
                     draw_circle(hud.x + 10.0 + i as f32 * 9.0, hud.y + hud.h - 8.0, 2.0, rgb(8, 10, 18));
                 }
             } else {
-                fill_round(hud.x, hud.y, hud.w, hud.h, 16.0, Color::new(0.0, 0.0, 0.0, 0.38));
+                panel(hud.x, hud.y, hud.w, hud.h, 16.0);
             }
             let g = hud.w * 0.008;
             let single = hud.w > hud.h * 6.0;
@@ -3059,7 +3263,7 @@ impl App {
                     let mid = row_y + row_h * if single { 0.74 } else { 0.5 };
                     if single {
                         let wide = measure(&hint, size).width;
-                        fill_round(hud.x + hint_x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0, Color::new(0.0, 0.0, 0.0, 0.55));
+                        panel(hud.x + hint_x, mid - size * 0.75, wide + 22.0, size * 1.5, 8.0);
                     }
                     text_l(&hint, hud.x + hint_x + if single { 11.0 } else { g * 2.0 }, mid, size, th.text);
                 }
@@ -3082,6 +3286,10 @@ impl App {
         self.strip_letter = strip_letter;
         if open_settings {
             self.settings_open = true;
+        }
+        if open_menu {
+            self.pause = 1;
+            self.audio.play(Sfx::Tap);
         }
         if let Some(msg) = toast_msg {
             self.toast(msg);

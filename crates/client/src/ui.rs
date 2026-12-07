@@ -58,13 +58,23 @@ pub fn lerp_c(a: Color, b: Color, t: f32) -> Color {
 
 pub fn fill_round(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
     let r = r.min(w / 2.0).min(h / 2.0);
+    // three rectangles and four corner fans that only touch at their edges, so translucent
+    // colours never double up where shapes would overlap
     draw_rectangle(x + r, y, w - 2.0 * r, h, c);
     draw_rectangle(x, y + r, r, h - 2.0 * r, c);
     draw_rectangle(x + w - r, y + r, r, h - 2.0 * r, c);
-    draw_circle(x + r, y + r, r, c);
-    draw_circle(x + w - r, y + r, r, c);
-    draw_circle(x + r, y + h - r, r, c);
-    draw_circle(x + w - r, y + h - r, r, c);
+    let steps = ((r * 0.6) as usize).clamp(4, 10);
+    for (cx, cy, a0) in [
+        (x + r, y + r, std::f32::consts::PI),
+        (x + w - r, y + r, std::f32::consts::PI * 1.5),
+        (x + w - r, y + h - r, 0.0),
+        (x + r, y + h - r, std::f32::consts::PI * 0.5),
+    ] {
+        for i in 0..steps {
+            let (t0, t1) = (a0 + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32, a0 + std::f32::consts::FRAC_PI_2 * (i + 1) as f32 / steps as f32);
+            draw_triangle(vec2(cx, cy), vec2(cx + r * t0.cos(), cy + r * t0.sin()), vec2(cx + r * t1.cos(), cy + r * t1.sin()), c);
+        }
+    }
 }
 
 pub fn grad_v(x: f32, y: f32, w: f32, h: f32, top: Color, bot: Color) {
@@ -128,14 +138,69 @@ pub struct Btn {
 
 pub fn button(inp: &Input, r: Rect, label: &str, enabled: bool, style: &Btn, size: f32) -> bool {
     let hot = enabled && inp.down && r.contains(inp.press_pos) && r.contains(inp.pos);
-    let base = if enabled { style.fill } else { Color::new(0.35, 0.38, 0.42, 0.85) };
-    let body = if hot { lerp_c(base, BLACK, 0.25) } else { base };
-    fill_round(r.x, r.y + 3.0, r.w, r.h, 12.0, Color::new(0.0, 0.0, 0.0, 0.35));
-    fill_round(r.x, r.y, r.w, r.h, 12.0, body);
-    fill_round(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h * 0.45, 10.0, Color::new(1.0, 1.0, 1.0, 0.10));
-    let tc = if enabled { style.text } else { Color::new(0.8, 0.82, 0.85, 0.8) };
-    text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, tc);
+    let base = if enabled { style.fill } else { Color::new(0.24, 0.27, 0.32, 0.9) };
+    let body = if hot { lerp_c(base, BLACK, 0.22) } else { base };
+    let dy = if hot { 1.5 } else { 0.0 };
+    let rad = (r.h * 0.28).clamp(8.0, 18.0);
+    fill_round(r.x, r.y + 4.0, r.w, r.h, rad, Color::new(0.0, 0.0, 0.0, 0.28));
+    // a hairline edge in a lighter tint of the fill, then the face and a soft sheen on its upper half
+    fill_round(r.x, r.y + dy, r.w, r.h, rad, lerp_c(body, WHITE, if enabled { 0.30 } else { 0.10 }));
+    fill_round(r.x + 1.5, r.y + 1.5 + dy, r.w - 3.0, r.h - 3.0, rad - 1.0, body);
+    fill_round(r.x + 3.0, r.y + 3.0 + dy, r.w - 6.0, (r.h - 6.0) * 0.46, (rad - 3.0).max(4.0), Color::new(1.0, 1.0, 1.0, if enabled { 0.09 } else { 0.04 }));
+    let tc = if enabled { style.text } else { Color::new(0.7, 0.73, 0.78, 0.8) };
+    text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0 + dy, size, tc);
     enabled && inp.tapped_in(r)
+}
+
+/// A frosted dark panel: the common background for lists, dialogs and chips.
+pub fn panel(x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let r = r.max(6.0);
+    fill_round(x, y + 3.0, w, h, r, Color::new(0.0, 0.0, 0.0, 0.22));
+    fill_round(x, y, w, h, r, Color::new(0.55, 0.75, 1.0, 0.16));
+    fill_round(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r - 1.0, Color::new(0.02, 0.06, 0.12, 0.74));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Menu,
+    Sound(bool),
+    View,
+}
+
+/// A round icon button drawn from simple shapes (no font or image needed).
+pub fn icon_button(inp: &Input, r: Rect, icon: Icon, active: bool) -> bool {
+    let hot = inp.down && r.contains(inp.press_pos) && r.contains(inp.pos);
+    let c = vec2(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let rad = r.w.min(r.h) / 2.0;
+    let base = if active { Color::new(0.14, 0.40, 0.60, 0.92) } else { Color::new(0.03, 0.07, 0.13, 0.74) };
+    draw_circle(c.x, c.y + 2.0, rad, Color::new(0.0, 0.0, 0.0, 0.25));
+    draw_circle(c.x, c.y, rad, Color::new(0.6, 0.8, 1.0, 0.28));
+    draw_circle(c.x, c.y, rad - 1.5, if hot { lerp_c(base, WHITE, 0.16) } else { base });
+    let ink = Color::new(0.94, 0.97, 1.0, 0.95);
+    let u = rad * 0.5;
+    match icon {
+        Icon::Menu => {
+            for dy in [-0.55f32, 0.0, 0.55] {
+                draw_rectangle(c.x - u, c.y + dy * u - u * 0.09, u * 2.0, u * 0.18, ink);
+            }
+        }
+        Icon::Sound(on) => {
+            draw_rectangle(c.x - u * 0.95, c.y - u * 0.3, u * 0.55, u * 0.6, ink);
+            draw_triangle(vec2(c.x - u * 0.4, c.y - u * 0.3), vec2(c.x - u * 0.4, c.y + u * 0.3), vec2(c.x + u * 0.15, c.y), ink);
+            draw_triangle(vec2(c.x - u * 0.4, c.y - u * 0.3), vec2(c.x + u * 0.15, c.y - u * 0.75), vec2(c.x + u * 0.15, c.y), ink);
+            draw_triangle(vec2(c.x - u * 0.4, c.y + u * 0.3), vec2(c.x + u * 0.15, c.y + u * 0.75), vec2(c.x + u * 0.15, c.y), ink);
+            if on {
+                draw_circle_lines(c.x + u * 0.1, c.y, u * 0.9, 1.8, ink);
+            } else {
+                draw_line(c.x + u * 0.4, c.y - u * 0.6, c.x + u * 1.2, c.y + u * 0.6, 2.2, Color::new(1.0, 0.45, 0.4, 1.0));
+            }
+        }
+        Icon::View => {
+            draw_rectangle_lines(c.x - u, c.y - u * 0.75, u * 1.3, u * 1.2, 1.8, ink);
+            draw_rectangle_lines(c.x - u * 0.3, c.y - u * 0.45, u * 1.3, u * 1.2, 1.8, ink);
+        }
+    }
+    inp.tapped_in(r)
 }
 
 /// A colour for each seat of an arena.
