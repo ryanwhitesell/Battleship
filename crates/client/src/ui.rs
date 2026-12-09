@@ -22,7 +22,7 @@ impl Input {
             released: is_mouse_button_released(MouseButton::Left),
             press_pos: prev.press_pos,
         };
-        if let Some(t) = touches().first() {
+        if let Some(t) = screen_touches().first() {
             i.pos = t.position;
             match t.phase {
                 TouchPhase::Started => {
@@ -42,6 +42,17 @@ impl Input {
     pub fn tapped_in(&self, r: Rect) -> bool {
         self.released && r.contains(self.press_pos) && r.contains(self.pos)
     }
+}
+
+/// Active touches in the same units as `mouse_position` and `screen_width`.
+/// Macroquad reports them in physical pixels, which is off by the display scale on tablets.
+pub fn screen_touches() -> Vec<Touch> {
+    let scale = screen_dpi_scale();
+    let mut ts = touches();
+    for t in &mut ts {
+        t.position /= scale;
+    }
+    ts
 }
 
 pub fn rgb(r: u8, g: u8, b: u8) -> Color {

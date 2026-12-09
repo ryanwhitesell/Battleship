@@ -1668,7 +1668,7 @@ impl App {
         let f2 = vec2(fwd3.x, fwd3.z).normalize_or_zero();
         let r2 = vec2(-f2.y, f2.x);
         let screen_pan = |dx: f32, dy: f32| r2 * (-dx * unit) + f2 * (dy * unit / sp);
-        let ts = touches();
+        let ts = screen_touches();
         if ts.len() >= 2 {
             self.multi_touch = true;
             let (a, b) = (ts[0].position, ts[1].position);
