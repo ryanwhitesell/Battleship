@@ -73,6 +73,7 @@ uniform float Squares;
 uniform vec3 GridCol;
 uniform vec2 BoardA;
 uniform vec2 BoardB;
+uniform float Pixel;
 
 // light from an overhead projector: a crisp core and a soft bleed along every cell line
 float projected(vec2 l) {
@@ -113,8 +114,75 @@ vec3 waves(vec2 p) {
     return vec3(h / sum, g / sum);
 }
 
+// a clear, shallow tray: calm water, sharp grid and bevelled sockets, anti-aliased to the pixel
+vec3 tray(vec3 w) {
+    float h = w.x;
+    float aa = clamp(length(CamPos - wp) * Pixel, 0.002, 0.08);
+    vec2 g = w.yz * 0.3;
+    vec2 q = uv * 4.0 + vec2(Time * 0.4, -Time * 0.3);
+    float n0 = noise(q);
+    g += vec2(noise(q + vec2(0.2, 0.0)) - n0, noise(q + vec2(0.0, 0.2)) - n0) * 0.45;
+    float sw = uv.x * 0.62 + uv.y * 0.36 - Time * 0.95;
+    g += vec2(0.62, 0.36) * cos(sw) * 0.16;
+
+    vec3 N = normalize(AxN - (AxU * g.x + AxV * g.y) * 0.4);
+    vec3 V = normalize(CamPos - wp);
+    float fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    vec3 R = reflect(-V, N);
+
+    // body: deeper in the middle, clearer toward the walls, squares faintly chequered
+    float middle = 1.0 - length(uv / Squares - 0.5) * 1.35;
+    float patchy = fbm(uv * 0.35 + vec2(Time * 0.02, 3.0));
+    vec3 col = mix(Shallow * 0.62, Deep * 1.25, clamp(middle * 0.8 + (patchy - 0.5) * 0.7, 0.0, 1.0));
+    col *= 0.86 + 0.24 * max(dot(N, LightDir), 0.0) + (h - 0.45) * 0.16;
+    col *= 1.0 + 0.09 * (mod(floor(uv.x) + floor(uv.y), 2.0) - 0.5);
+
+    // fine caustic web, two scales drifting against each other
+    float c1 = noise(uv * 2.6 + g * 0.5 + vec2(Time * 0.26, Time * 0.1));
+    float c2 = noise(uv * 2.6 - g * 0.3 + vec2(5.0 - Time * 0.19, 2.0 + Time * 0.15));
+    float c3 = noise(uv * 5.1 + g * 0.4 + vec2(-Time * 0.31, 9.0));
+    float web = pow(max(1.0 - abs(c1 - c2) * 3.2, 0.0), 12.0) + 0.45 * pow(max(1.0 - abs(c2 - c3) * 3.2, 0.0), 14.0);
+    col += Shallow * web * 0.2;
+
+    // sky sheen and small, tight glints
+    float cloud = fbm(vec2(dot(R, AxU), dot(R, AxV)) * 2.3 + vec2(Time * 0.02, 0.0));
+    col = mix(col, mix(SkyLo, SkyHi, smoothstep(0.4, 0.75, cloud)), clamp(fres * 1.2 + 0.03, 0.0, 0.5));
+    float rl = max(dot(R, LightDir), 0.0);
+    col += SunCol * (pow(rl, 600.0) * 0.7 + pow(rl, 60.0) * 0.06);
+
+    // the walls shade the water at the edges
+    float e = min(min(uv.x, Squares - uv.x), min(uv.y, Squares - uv.y));
+    col *= mix(0.55, 1.0, smoothstep(0.0, 0.55, e));
+
+    // sockets seen through the water: drop shadow, bevelled rim lit from the upper left, dark bore
+    vec2 b = uv + g * 0.008;
+    vec2 c = fract(b) - 0.5;
+    float r = length(c);
+    float facing = dot(c / max(r, 0.001), vec2(-0.6, -0.8));
+    float shade = 1.0 - smoothstep(0.15, 0.27, length(c - vec2(0.035, 0.05)));
+    col *= 1.0 - 0.35 * shade;
+    float outer = 1.0 - smoothstep(0.19 - aa, 0.19 + aa, r);
+    float inner = 1.0 - smoothstep(0.128 - aa, 0.128 + aa, r);
+    col = mix(col, mix(vec3(0.05, 0.2, 0.25), vec3(0.62, 0.9, 0.92), 0.5 + 0.5 * facing), (outer - inner) * 0.8);
+    float bore = mix(0.0, 1.0, smoothstep(-0.2, 1.0, -facing)) * smoothstep(0.05, 0.128, r);
+    col = mix(col, vec3(0.004, 0.022, 0.036) + vec3(0.05, 0.16, 0.18) * bore, inner * 0.94);
+
+    // projected grid: a hairline core that never drops below a pixel, with a gentle bloom
+    vec2 l = abs(fract(uv + g * 0.012 + 0.5) - 0.5);
+    float d = min(l.x, l.y);
+    float core = 1.0 - smoothstep(0.011 - aa * 0.6, 0.011 + aa * 0.6, d);
+    float lit = core * 0.82 + exp(-d * 26.0) * 0.2 + exp(-length(l) * 17.0) * 0.4;
+    float scan = 0.93 + 0.07 * sin((uv.x + uv.y) * 5.0 - Time * 2.2);
+    col += GridCol * lit * scan * Grid * 1.1;
+    return col;
+}
+
 void main() {
     vec3 w = waves(uv);
+    if (Sea < 0.5) {
+        gl_FragColor = vec4(tray(w), 1.0);
+        return;
+    }
     float h = w.x;
     float dist = length(wp.xz - Focus.xz);
     float calm = mix(1.0, 1.0 / (1.0 + dist * 0.035), Sea);
@@ -176,13 +244,6 @@ void main() {
     float fn1 = fbm(uv * 4.2 + g * 0.6 + vec2(Time * 0.2, 0.0));
     float foam = smoothstep(0.58, 0.8, h) * smoothstep(0.55, 0.75, fn1);
 
-    if (Sea < 0.5) {
-        // foam lapping against the tray walls, and the walls shading the water
-        float e = min(min(uv.x, Squares - uv.x), min(uv.y, Squares - uv.y));
-        col *= mix(0.5, 1.0, smoothstep(0.0, 0.7, e));
-        float lap = 1.0 - smoothstep(0.02, 0.16 + 0.1 * sin(Time * 1.6 + uv.x * 2.1 + uv.y * 2.7), e);
-        foam = max(foam, lap * smoothstep(0.38, 0.66, fbm(uv * 7.0 + vec2(Time * 0.35, -Time * 0.2))));
-    }
     // white caps: torn foam on the breakers, short crests flicking between them, spray on the heaving swells
     vec2 along = vec2(dot(uv, run), dot(uv, vec2(-run.y, run.x)));
     vec2 torn = vec2(fbm(uv * 1.7 + Time * 0.21), fbm(uv * 1.7 + 9.0 - Time * 0.18)) - 0.47;
@@ -190,29 +251,15 @@ void main() {
     float breaker = ridge * smoothstep(0.46, 0.7, lace) * 0.7;
     float flick = noise(uv * 1.5 + torn * 2.0 + vec2(-Time * 1.05, Time * 0.4));
     float cap = smoothstep(0.82, 1.02, flick * 0.65 + h * 0.52) * smoothstep(0.46, 0.68, lace);
-    float heave = (1.0 - Sea) * smoothstep(0.18, 0.62, color.r) * smoothstep(0.34, 0.62, lace + (flick - 0.5) * 0.35);
-    foam = max(foam, clamp(max(max(breaker * 1.4, cap), heave * 1.15), 0.0, 1.0) * mix(1.0, calm, 0.6));
-    if (Sea > 0.5) {
-        foam = max(foam, smoothstep(0.17, 0.4, wp.y) * smoothstep(0.34, 0.66, fbm(uv * 3.4 + vec2(Time * 0.5, -Time * 0.3))));
-    }
+    foam = max(foam, clamp(max(breaker * 1.4, cap), 0.0, 1.0) * mix(1.0, calm, 0.6));
+    foam = max(foam, smoothstep(0.17, 0.4, wp.y) * smoothstep(0.34, 0.66, fbm(uv * 3.4 + vec2(Time * 0.5, -Time * 0.3))));
     col = mix(col, vec3(0.9, 0.95, 0.97) * (0.82 + 0.3 * lace), clamp(foam * mix(0.34, 0.8, Sea), 0.0, 0.85));
 
-    if (Sea < 0.5) {
-        // submerged peg sockets and the shadow of the grid wires, bent by the ripples
-        vec2 b = uv + g * 0.022;
-        vec2 l = abs(fract(b + 0.5) - 0.5);
-        float r = length(fract(b) - 0.5);
-        float hole = 1.0 - smoothstep(0.085, 0.115, r);
-        float rim = smoothstep(0.105, 0.13, r) * (1.0 - smoothstep(0.15, 0.175, r));
-        col = mix(col, vec3(0.005, 0.025, 0.04), hole * 0.82);
-        col = mix(col, vec3(0.42, 0.72, 0.76), rim * 0.5);
-    } else {
-        col = mix(col, FogCol, smoothstep(24.0, 112.0, dist));
-    }
+    col = mix(col, FogCol, smoothstep(24.0, 112.0, dist));
     // the targeting grid, projected: it rides the swell, bends with every ripple and flickers faintly
     vec2 skew = g * 0.034;
     float cells = Squares / 10.0;
-    float lit = Sea < 0.5 ? projected(uv + skew) : max(projected((uv - BoardA) * cells + skew), projected((uv - BoardB) * cells + skew));
+    float lit = max(projected((uv - BoardA) * cells + skew), projected((uv - BoardB) * cells + skew));
     float scan = 0.9 + 0.1 * sin((uv.x + uv.y) * 5.0 - Time * 2.2);
     float catch_light = 0.72 + 0.5 * h + foam * 0.5;
     col += GridCol * lit * scan * catch_light * Grid;
@@ -337,7 +384,7 @@ impl Shaders {
             ShaderSource::Glsl { vertex: VERTEX, fragment: &water_src },
             MaterialParams {
                 pipeline_params: pipeline(None, true),
-                uniforms: vec![f1("Time"), f1("Sea"), f1("Grid"), f1("Squares"), v3("GridCol"), UniformDesc::new("BoardA", UniformType::Float2), UniformDesc::new("BoardB", UniformType::Float2), v3("AxU"), v3("AxV"), v3("AxN"), v3("CamPos"), v3("LightDir"), v3("Deep"), v3("Shallow"), v3("SkyLo"), v3("SkyHi"), v3("SunCol"), v3("FogCol"), v3("Focus")],
+                uniforms: vec![f1("Time"), f1("Sea"), f1("Grid"), f1("Squares"), f1("Pixel"), v3("GridCol"), UniformDesc::new("BoardA", UniformType::Float2), UniformDesc::new("BoardB", UniformType::Float2), v3("AxU"), v3("AxV"), v3("AxN"), v3("CamPos"), v3("LightDir"), v3("Deep"), v3("Shallow"), v3("SkyLo"), v3("SkyHi"), v3("SunCol"), v3("FogCol"), v3("Focus")],
                 textures: vec![],
             },
         )
@@ -413,6 +460,9 @@ impl Shaders {
         m.set_uniform("Grid", if w.grid { 0.58f32 } else if w.sea { 0.0 } else { 0.28 });
         m.set_uniform("GridCol", c3(crate::scheme::light()));
         m.set_uniform("Squares", w.squares);
+        // the width of one screen pixel at unit distance, in board squares
+        let pixel = 2.0 * (crate::world3d::FOVY * 0.5).tan() / (screen_height() * screen_dpi_scale()).max(1.0);
+        m.set_uniform("Pixel", pixel * w.squares / 10.0);
         m.set_uniform("BoardA", w.boards[0]);
         m.set_uniform("BoardB", w.boards[1]);
         m.set_uniform("AxU", w.u);

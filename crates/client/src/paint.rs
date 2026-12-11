@@ -3,7 +3,7 @@
 //! Everything is drawn in "virtual" units through [`P`], which multiplies by a resolution factor,
 //! so the same drawing code produces crisp textures at whatever pixel size we choose.
 
-use crate::console::{strip, NAVY};
+use crate::console::{strip, COMPASS, NAVY};
 use battleship_core::ShipKind;
 use crate::scheme::Tape;
 use crate::world3d::{mix, rgb};
@@ -95,6 +95,20 @@ impl P {
             }
         }
     }
+    /// Scratches, scuffs and grime from years of play.
+    pub fn wear(&self, x: f32, y: f32, w: f32, h: f32, n: usize) {
+        for i in 0..n {
+            let (px, py) = (gen_range(x, x + w), gen_range(y, y + h));
+            let ang: f32 = gen_range(-0.5, 0.5) + if i % 5 == 0 { 1.4 } else { 0.0 };
+            let len = gen_range(3.0, 26.0f32).min(w).min(h.max(8.0));
+            let (ex, ey) = ((px + ang.cos() * len).min(x + w), (py + ang.sin() * len).clamp(y, y + h));
+            self.line(px, py, ex, ey, 0.8, Color::new(1.0, 1.0, 1.0, gen_range(0.04, 0.16)));
+            self.line(px, py + 1.2, ex, ey + 1.2, 0.8, Color::new(0.0, 0.0, 0.0, gen_range(0.06, 0.2)));
+        }
+        for _ in 0..n / 6 {
+            self.circ(gen_range(x, x + w), gen_range(y, y + h), gen_range(2.0, 9.0), Color::new(0.0, 0.0, 0.0, gen_range(0.04, 0.12)));
+        }
+    }
     /// A bevelled frame: light on the top/left, dark on the bottom/right.
     pub fn bevel(&self, x: f32, y: f32, w: f32, h: f32, th: f32, light: Color, dark: Color) {
         self.rect(x, y, w, th, light);
@@ -138,12 +152,22 @@ impl P {
 
 /// Renders into a texture of `vw*k` x `vh*k` pixels, painted in virtual units.
 pub fn paint_k(vw: f32, vh: f32, k: f32, f: impl Fn(&P)) -> RenderTarget {
-    let (w, h) = ((vw * k) as u32, (vh * k) as u32);
-    let rt = render_target(w, h);
+    paint_into(vw, vh, k, ((vw * k).round() as u32, (vh * k).round() as u32), f)
+}
+
+/// As [`paint_k`], but stored at a power-of-two size with mipmaps, so fine print stays steady when
+/// drawn small. The picture may be stretched in the texture; the quad it is laid on restores it.
+pub fn paint_mip(vw: f32, vh: f32, k: f32, size: (u32, u32), f: impl Fn(&P)) -> RenderTarget {
+    mipmapped(paint_into(vw, vh, k, size, f))
+}
+
+fn paint_into(vw: f32, vh: f32, k: f32, size: (u32, u32), f: impl Fn(&P)) -> RenderTarget {
+    let (w, h) = (vw * k, vh * k);
+    let rt = render_target(size.0, size.1);
     rt.texture.set_filter(FilterMode::Linear);
     let cam = Camera2D {
-        zoom: vec2(2.0 / w as f32, 2.0 / h as f32),
-        target: vec2(w as f32 * 0.5, h as f32 * 0.5),
+        zoom: vec2(2.0 / w, 2.0 / h),
+        target: vec2(w * 0.5, h * 0.5),
         render_target: Some(rt.clone()),
         ..Default::default()
     };
@@ -166,7 +190,7 @@ fn navy() -> Color {
 
 /// 12x12 cells of art covering cell coordinates -1..11. Holes at 150 + 100 i.
 pub fn board(squares: usize) -> RenderTarget {
-    paint_k(1200.0, 1200.0, 1.7, move |p| {
+    paint_mip(1200.0, 1200.0, 2048.0 / 1200.0, (2048, 2048), move |p| {
         let navy = navy();
         p.rect(0.0, 0.0, 1200.0, 1200.0, navy);
         p.brushed(0.0, 0.0, 1200.0, 1200.0, 900, false);
@@ -337,7 +361,26 @@ pub fn board(squares: usize) -> RenderTarget {
         }
         // a final glass glare across the upper-left
         p.tri([(100.0, 100.0), (640.0, 100.0), (100.0, 640.0)], Color::new(1.0, 1.0, 1.0, 0.035));
+        // handling wear on the moulded border, and small screws between the legends
+        for (x, y, w, h) in [(24.0, 22.0, 1150.0, 60.0), (24.0, 1118.0, 1150.0, 60.0), (22.0, 90.0, 60.0, 1020.0), (1118.0, 90.0, 60.0, 1020.0)] {
+            p.wear(x, y, w, h, 90);
+        }
+        for q in [200.0f32, 500.0, 700.0, 1000.0] {
+            for (x, y) in [(q, 1148.0), (1148.0, q)] {
+                p.screw(x, y, 6.0, q * 0.017);
+            }
+        }
     })
+}
+
+/// Builds smaller copies of a painted texture so it does not shimmer when drawn small.
+fn mipmapped(rt: RenderTarget) -> RenderTarget {
+    let id = rt.texture.raw_miniquad_id();
+    // SAFETY: called from the render thread after painting has been flushed.
+    let gl = unsafe { get_internal_gl() };
+    gl.quad_context.texture_generate_mipmaps(id);
+    gl.quad_context.texture_set_filter(id, macroquad::miniquad::FilterMode::Linear, macroquad::miniquad::MipmapFilterMode::Linear);
+    rt
 }
 
 // ------------------------------------------------------------------ left lid decal
@@ -349,13 +392,23 @@ fn panel_base(p: &P, w: f32, h: f32, seed_n: usize) {
     p.rrect(12.0, 12.0, w - 24.0, h - 24.0, 24.0, shell(8, 14, 28));
     p.rrect(18.0, 18.0, w - 36.0, h - 36.0, 20.0, shell(14, 22, 40));
     p.bevel(24.0, 24.0, w - 48.0, h - 48.0, 2.0, Color::new(1.0, 1.0, 1.0, 0.1), Color::new(0.0, 0.0, 0.0, 0.4));
+    p.wear(26.0, 26.0, w - 52.0, h - 52.0, 260);
     for (x, y, an) in [(40.0, 40.0, 0.3), (w - 40.0, 40.0, 1.1), (40.0, h - 40.0, 0.7), (w - 40.0, h - 40.0, 1.4)] {
         p.screw(x, y, 11.0, an);
+    }
+    // rivets down both edges and engraved seams between them
+    for i in 1..14 {
+        let y = i as f32 * h / 14.0;
+        for x in [32.0, w - 32.0] {
+            p.rivet(x, y, 3.5);
+            p.line(x, y + 12.0, x, y + h / 14.0 - 12.0, 1.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            p.line(x + 1.5, y + 12.0, x + 1.5, y + h / 14.0 - 12.0, 0.8, Color::new(1.0, 1.0, 1.0, 0.08));
+        }
     }
 }
 
 pub fn decal_left() -> RenderTarget {
-    paint_k(620.0, 1200.0, 1.7, |p| {
+    paint_mip(620.0, 1200.0, 1.75, (1024, 2048), |p| {
         panel_base(p, 620.0, 1200.0, 2200);
         let ink = rgb(240, 214, 140);
         // radar scope
@@ -491,7 +544,7 @@ pub fn fleet_lamp(count: usize, i: usize, k: usize) -> (f32, f32) {
 
 pub fn decal_right(fleet: &[ShipKind]) -> RenderTarget {
     let fleet = fleet.to_vec();
-    paint_k(620.0, 1200.0, 1.7, move |p| {
+    paint_mip(620.0, 1200.0, 1.75, (1024, 2048), move |p| {
         panel_base(p, 620.0, 1200.0, 2200);
         let ink = rgb(240, 214, 140);
         // keypad housing
@@ -568,7 +621,7 @@ pub fn decal_right(fleet: &[ShipKind]) -> RenderTarget {
 
 /// 26 x 3.6 units; px = (x + 13) * 80, py = (z - 0.8) * 80 in virtual units.
 pub fn face() -> RenderTarget {
-    paint_k(2080.0, 288.0, 1.5, |p| {
+    paint_mip(2080.0, 288.0, 2.0, (4096, 512), |p| {
         let (w, h) = (2080.0, 288.0);
         p.vgrad(0.0, 0.0, w, h, shell(28, 38, 68), shell(12, 18, 34));
         p.brushed(0.0, 0.0, w, h, 1600, true);
@@ -576,6 +629,7 @@ pub fn face() -> RenderTarget {
         p.rrect(16.0, 12.0, w - 32.0, h - 24.0, 22.0, shell(6, 10, 22));
         p.rrect(22.0, 18.0, w - 44.0, h - 36.0, 18.0, shell(14, 22, 42));
         p.bevel(30.0, 24.0, w - 60.0, h - 48.0, 2.0, Color::new(1.0, 1.0, 1.0, 0.1), Color::new(0.0, 0.0, 0.0, 0.4));
+        p.wear(34.0, 28.0, w - 68.0, h - 56.0, 420);
         let px = |x: f32| (x + 13.0) * 80.0;
         let pz = |z: f32| (z - 0.8) * 80.0;
         let ink = rgb(238, 228, 184);
@@ -622,6 +676,31 @@ pub fn face() -> RenderTarget {
         }
         p.text("A-J  =  ROW", px(-4.1), pz(3.95), 16.0, dim);
         p.text("1-10  =  COLUMN", px(4.0), pz(3.95), 16.0, dim);
+        // signal traces printed from each lamp down to its button, with solder pads
+        for b in s.btn.iter() {
+            let (x, y0, y1) = (px(b.x), pz(b.y - 0.95) + 17.0, pz(b.y) - 48.0);
+            for dx in [-7.0f32, 7.0] {
+                p.line(x + dx, y0, x + dx, y1, 1.4, Color::new(0.86, 0.7, 0.36, 0.5));
+                p.circ(x + dx, y0, 2.6, Color::new(0.9, 0.76, 0.42, 0.8));
+                p.circ(x + dx, y1, 2.6, Color::new(0.9, 0.76, 0.42, 0.8));
+            }
+        }
+        // hazard chevrons either side of the fire button
+        for side in [-1.0f32, 1.0] {
+            let x = px(s.fire.x) + side * 94.0;
+            p.rect(x - 11.0, pz(s.fire.y) - 74.0, 22.0, 148.0, shell(4, 6, 10));
+            for k in 0..7 {
+                let y = pz(s.fire.y) - 72.0 + k as f32 * 20.0;
+                p.tri([(x - 10.0, y + 12.0), (x + 10.0, y), (x + 10.0, y + 9.0)], rgb(232, 178, 34));
+                p.tri([(x - 10.0, y + 12.0), (x + 10.0, y + 9.0), (x - 10.0, y + 21.0)], rgb(232, 178, 34));
+            }
+        }
+        // screws at the head and foot of every section seam
+        for sx in [-5.9f32, 5.5, 9.1] {
+            for y in [52.0, h - 52.0] {
+                p.screw(px(sx), y, 7.0, sx + y * 0.01);
+            }
+        }
         // ON and FIRE
         p.circ(px(s.on.x), pz(s.on.y), 38.0, shell(2, 4, 8));
         p.ring(px(s.on.x), pz(s.on.y), 36.0, 2.0, shell(70, 82, 112));
@@ -661,14 +740,11 @@ pub fn face() -> RenderTarget {
             }
             p.text(label, x, y - 74.0, 14.0, dim);
         }
-        // cup holder: concentric etched rings
-        p.circ(px(-11.9), pz(2.6), 112.0, shell(2, 4, 8));
-        for r in [108.0f32, 96.0, 84.0] {
-            p.ring(px(-11.9), pz(2.6), r, 1.4, shell(48, 60, 92));
-        }
+        compass_card(p, px(COMPASS.0), pz(COMPASS.1));
         // plaque
-        p.plate(px(0.5) - 200.0, pz(3.75) - 22.0, 400.0, 36.0, 8.0);
-        p.text("ELECTRONIC NAVAL COMMAND", px(0.5), pz(3.75) - 3.0, 22.0, mix(ink, shell(20, 28, 50), 0.15));
+        // below the button labels, which run to 236
+        p.plate(px(0.5) - 200.0, 244.0, 400.0, 30.0, 8.0);
+        p.text("ELECTRONIC NAVAL COMMAND", px(0.5), 260.0, 22.0, mix(ink, shell(20, 28, 50), 0.15));
         for (x, y) in [(40.0, 34.0), (w - 40.0, 34.0), (40.0, h - 34.0), (w - 40.0, h - 34.0)] {
             p.screw(x, y, 10.0, x * 0.01);
         }
@@ -676,12 +752,40 @@ pub fn face() -> RenderTarget {
     })
 }
 
+/// The printed card of the console compass, 1.06 console units in radius.
+fn compass_card(p: &P, x: f32, y: f32) {
+    let ink = rgb(44, 34, 24);
+    let red = rgb(158, 40, 30);
+    p.circ(x, y, 112.0, shell(2, 4, 8));
+    p.circ(x, y, 90.0, rgb(214, 200, 162));
+    p.circ(x, y, 84.0, rgb(236, 226, 196));
+    p.ring(x, y, 82.0, 1.2, ink);
+    p.ring(x, y, 70.0, 0.8, ink);
+    for d in 0..72 {
+        let a = d as f32 / 72.0 * TAU;
+        let (inner, th) = if d % 6 == 0 { (68.0, 1.8) } else { (75.0, 0.9) };
+        p.line(x + a.cos() * inner, y + a.sin() * inner, x + a.cos() * 82.0, y + a.sin() * 82.0, th, ink);
+    }
+    for k in 0..8 {
+        let a = k as f32 / 8.0 * TAU - PI * 0.5;
+        let len = if k % 2 == 0 { 46.0 } else { 30.0 };
+        let tip = (x + a.cos() * len, y + a.sin() * len);
+        let side = |s: f32| (x + (a + s).cos() * 10.0, y + (a + s).sin() * 10.0);
+        p.tri([tip, side(PI * 0.5), (x, y)], if k == 0 { red } else { ink });
+        p.tri([tip, side(-PI * 0.5), (x, y)], rgb(170, 150, 108));
+    }
+    for (k, letter) in ["N", "E", "S", "W"].iter().enumerate() {
+        let a = k as f32 / 4.0 * TAU - PI * 0.5;
+        p.text(letter, x + a.cos() * 58.0, y + a.sin() * 58.0, 22.0, if k == 0 { red } else { ink });
+    }
+}
+
 // ------------------------------------------------------------------ tape measure
 
 /// A steel tape for the board rims. 2400 x 80 covering board coordinates -1..11 (200 units per cell);
 /// ticks hang from the bottom edge, which is laid toward the water.
 pub fn tape(c: Tape) -> RenderTarget {
-    paint_k(2400.0, 80.0, 1.4, move |p| {
+    paint_mip(2400.0, 80.0, 1.7, (4096, 128), move |p| {
         p.vgrad(0.0, 0.0, 2400.0, 80.0, c.top, c.bottom);
         p.brushed(0.0, 0.0, 2400.0, 80.0, 500, true);
         p.rect(0.0, 0.0, 2400.0, 3.0, c.edge);

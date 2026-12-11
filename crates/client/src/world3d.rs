@@ -207,7 +207,7 @@ pub struct Cam {
     inv: Mat4,
 }
 
-const FOVY: f32 = 0.62;
+pub const FOVY: f32 = 0.62;
 
 impl Cam {
     fn make(pos: Vec3, target: Vec3, w: f32, h: f32, portrait: bool, console: bool) -> Cam {
@@ -1706,11 +1706,11 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
         let o = s.p(u0, 0.07, 0.0);
         let d = s.xf.du();
         let fade_a = s.a;
-        s.mb.lathe(o, d, &prof, 24, &|k, side| {
-            if side > 13 && side < 23 {
+        s.mb.lathe(o, d, &prof, 32, &|k, side| {
+            if side > 17 && side < 31 {
                 belly
             } else if skin.is_some() {
-                let c = camo(hull, k as f32 / n as f32 * len, (side as f32 / 24.0 * TAU).sin() * 0.5 + 0.5, 1.0);
+                let c = camo(hull, k as f32 / n as f32 * len, (side as f32 / 32.0 * TAU).sin() * 0.5 + 0.5, 1.0);
                 Color::new(c.r, c.g, c.b, c.a * fade_a)
             } else {
                 hullc
@@ -1748,7 +1748,7 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
         s.block(len * 0.5, 0.45, 0.0, 0.2, 0.002, 0.003, accent);
     } else {
         // ---- hull: many sections, four vertical bands per side, flared bow
-        let sections = ((len * 9.0) as usize).max(16);
+        let sections = ((len * 12.0) as usize).max(22);
         let bands = 4usize;
         let sheer = |f: f32| 0.05 * ((f - 0.42) * 2.0).powi(2);
         let wf = |tt: f32, f: f32| {
@@ -1844,17 +1844,17 @@ pub fn draw_ship(mb: &mut Mb, bo: Vec3, origin: Coord, kind: ShipKind, orient: O
                 // markings
                 for k in 0..(len * 5.0) as i32 {
                     let u = 0.3 + k as f32 * 0.2;
-                    s.flat([(u, dk_y + 0.029, -0.012), (u + 0.1, dk_y + 0.029, -0.012), (u + 0.1, dk_y + 0.029, 0.012), (u, dk_y + 0.029, 0.012)], white);
+                    s.flat([(u, dk_y + 0.041, -0.012), (u + 0.1, dk_y + 0.041, -0.012), (u + 0.1, dk_y + 0.041, 0.012), (u, dk_y + 0.041, 0.012)], white);
                 }
                 for sg in [-1.0f32, 1.0] {
-                    s.flat([(0.25, dk_y + 0.029, sg * 0.5 - 0.01), (len - 0.25, dk_y + 0.029, sg * 0.5 - 0.01), (len - 0.25, dk_y + 0.029, sg * 0.5 + 0.01), (0.25, dk_y + 0.029, sg * 0.5 + 0.01)], accent);
+                    s.flat([(0.25, dk_y + 0.041, sg * 0.5 - 0.01), (len - 0.25, dk_y + 0.041, sg * 0.5 - 0.01), (len - 0.25, dk_y + 0.041, sg * 0.5 + 0.01), (0.25, dk_y + 0.041, sg * 0.5 + 0.01)], accent);
                 }
                 for k in 0..4 {
                     let u = 0.45 + k as f32 * 0.07;
-                    s.flat([(u, dk_y + 0.029, -0.4), (u + 0.012, dk_y + 0.029, -0.4), (u + 0.012, dk_y + 0.029, 0.4), (u, dk_y + 0.029, 0.4)], dark);
+                    s.flat([(u, dk_y + 0.036, -0.4), (u + 0.012, dk_y + 0.036, -0.4), (u + 0.012, dk_y + 0.036, 0.4), (u, dk_y + 0.036, 0.4)], dark);
                 }
                 for u in [len * 0.32, len * 0.78] {
-                    s.flat([(u - 0.15, dk_y + 0.029, -0.38), (u + 0.15, dk_y + 0.029, -0.38), (u + 0.15, dk_y + 0.029, -0.2), (u - 0.15, dk_y + 0.029, -0.2)], mix(slab, BLACK, 0.3));
+                    s.flat([(u - 0.15, dk_y + 0.032, -0.38), (u + 0.15, dk_y + 0.032, -0.38), (u + 0.15, dk_y + 0.032, -0.2), (u - 0.15, dk_y + 0.032, -0.2)], mix(slab, BLACK, 0.3));
                 }
                 // aircraft parked on deck
                 s.plane(len * 0.3, dk_y + 0.03, 0.22, 1.0);

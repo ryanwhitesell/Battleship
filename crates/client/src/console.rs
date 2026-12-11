@@ -5,7 +5,7 @@
 //! then applied to quads, so the printed panels, decals and wood grain cost almost nothing per frame.
 
 use crate::fx::{Shaders, Water};
-use crate::world3d::{swells, vnoise, basis, frame, Frame, lid_hinge, lid_up, lit, mix, rgb, Cam, Mb, Side, LID_TILT, TRAY_Y};
+use crate::world3d::{swells, vnoise, basis, frame, Frame, lid_hinge, lid_up, lit, mix, rgb, Cam, Mb, Side, LID_TILT};
 use battleship_core::{Coord, Orient, ShipKind};
 use crate::scheme::shell;
 use macroquad::prelude::*;
@@ -299,7 +299,7 @@ pub fn draw_scene(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<us
     draw_dock(mb, &tel.fleet);
 
     // ---- control console
-    draw_console(mb, cam, a, t, lit_row, lit_col);
+    draw_console(mb, cam, a, t, lit_row, lit_col, detail);
 
     // ---- lid with the upright enemy board
     if detail {
@@ -570,13 +570,14 @@ fn pool(a: &Assets, cam: &Cam, fr: &Frame, lift: f32, t: f32, grid: bool, detail
         squares: crate::world3d::board() as f32,
         time: t,
     };
-    a.shaders.water_pool(&w, if detail { 40 } else { 22 }, &|x, y| {
+    a.shaders.water_pool(&w, if detail { 48 } else { 24 }, &|x, y| {
         // the surface heaves unevenly and is pinned flat where it meets the walls
         let edge = (x.min(10.0 - x).min(y.min(10.0 - y)) / 0.6).clamp(0.0, 1.0);
         let roll = ((x * 0.62 + y * 0.36 - t * 0.95).sin() * 0.62 + (y * 0.55 - x * 0.28 - t * 0.7 + 2.1).sin() * 0.38) * 0.062;
         let big = swells(x * 1.1, y * 1.1, t * 0.8);
         let lump = (vnoise(x * 0.8 + t * 0.45, y * 0.8 - t * 0.25) - 0.5) * 0.035 + (vnoise(x * 1.9 - t * 0.8, y * 1.8 + t * 0.55) - 0.5) * 0.018;
-        let h = ((roll + lump + big * 0.05) * edge).max(-0.012);
+        // kept shallow so the socket collars always stand clear of the surface
+        let h = ((roll + lump + big * 0.05) * 0.22 * edge).clamp(-0.006, 0.016);
         (fr.point(x, y) + off + fr.n * h, big * edge)
     });
 }
@@ -584,12 +585,12 @@ fn pool(a: &Assets, cam: &Cam, fr: &Frame, lift: f32, t: f32, grid: bool, detail
 /// Collars round every peg socket. The grid itself is light projected by the water shader.
 fn draw_relief(mb: &mut Mb, fr: &Frame, lift: f32) {
     let n = fr.n;
-    let collar = rgb(104, 150, 160);
+    let collar = rgb(138, 178, 190);
     let (squares, k) = (crate::world3d::board(), crate::world3d::square());
     for cy in 0..squares {
         for cx in 0..squares {
             let c = fr.point((cx as f32 + 0.5) * k, (cy as f32 + 0.5) * k) + n * (lift + 0.012);
-            open_ring(mb, c, n, &[(0.0, 0.185 * k), (0.035, 0.172 * k), (0.045, 0.148 * k), (0.012, 0.128 * k)], 12, collar);
+            open_ring(mb, c, n, &[(0.0, 0.2 * k), (0.026, 0.192 * k), (0.046, 0.172 * k), (0.048, 0.156 * k), (0.032, 0.14 * k), (0.008, 0.128 * k)], 24, collar);
         }
     }
 }
@@ -663,7 +664,7 @@ fn draw_bins(mb: &mut Mb) {
             let dir = vec3(ang.cos(), -0.15 + 0.4 * hr(sd + 4), ang.sin()).normalize();
             let y = 0.78 + (k % 3) as f32 * 0.07;
             let c = vec3(fx, y, fz);
-            mb.lathe(c - dir * 0.28, dir, &[(0.0, 0.09), (0.5, 0.09), (0.56, 0.06)], 8, &|_, _| col, 0.04);
+            mb.lathe(c - dir * 0.28, dir, &[(0.0, 0.07), (0.03, 0.115), (0.09, 0.115), (0.11, 0.082), (0.46, 0.076), (0.52, 0.068), (0.56, 0.045), (0.575, 0.012)], 12, &|_, _| col, 0.05);
         }
     }
 }
@@ -688,12 +689,12 @@ fn draw_dock(mb: &mut Mb, fleet: &[ShipKind]) {
     }
 }
 
-fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>) {
+fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usize>, lit_col: Option<usize>, detail: bool) {
     let s = strip();
     let (z0, z1) = (0.8f32, 4.4f32);
     let navy = shell(NAVY.0, NAVY.1, NAVY.2);
-    // raised block under the face
-    mb.cuboid(vec3(0.0, 0.78, (z0 + z1) * 0.5), vec3(13.0, 0.2, (z1 - z0) * 0.5), navy);
+    // raised block under the face; it stops short of the face, or the two fight for the same pixels
+    mb.cuboid(vec3(0.0, STRIP_Y - 0.23, (z0 + z1) * 0.5), vec3(13.0, 0.2, (z1 - z0) * 0.5), navy);
     // sloped front lip
     mb.quad_n([vec3(-13.0, 0.58, z1), vec3(13.0, 0.58, z1), vec3(13.0, STRIP_Y, z1), vec3(-13.0, STRIP_Y, z1)], shell(30, 42, 74), 0.0, Vec3::Z);
     let p = [vec3(-13.0, STRIP_Y, z0), vec3(13.0, STRIP_Y, z0), vec3(13.0, STRIP_Y, z1), vec3(-13.0, STRIP_Y, z1)];
@@ -705,13 +706,17 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
         let lit = Some(i) == lit_row || Some(i) == lit_col;
         let base = vec3(b.x, STRIP_Y, b.y);
         mb.soft_shadow(base + vec3(0.04, 0.005, 0.06), Vec3::X, Vec3::Z, 0.34, 0.34, 0.16, 0.4);
-        mb.lathe(base, Vec3::Y, &[(0.0, 0.43), (0.05, 0.43), (0.05, 0.38)], 20, &|_, _| shell(10, 12, 20), 0.0);
+        mb.lathe(base, Vec3::Y, &[(0.0, 0.43), (0.05, 0.43), (0.05, 0.38)], 32, &|_, _| shell(10, 12, 20), 0.0);
+        open_ring(mb, base, Vec3::Y, &[(0.04, 0.44), (0.1, 0.425), (0.115, 0.4), (0.1, 0.38), (0.05, 0.37)], 32, rgb(150, 158, 174));
         let cap = if lit { rgb(255, 242, 140) } else { rgb(218, 172, 28) };
-        mb.lathe(base + vec3(0.0, 0.05, 0.0), Vec3::Y, &[(0.0, 0.34), (0.06, 0.345), (0.13, 0.32), (0.16, 0.26), (0.17, 0.2)], 20, &|_, _| cap, if lit { 0.5 } else { 0.06 });
+        mb.lathe(base + vec3(0.0, 0.05, 0.0), Vec3::Y, &[(0.0, 0.34), (0.06, 0.345), (0.1, 0.337), (0.13, 0.32), (0.152, 0.29), (0.165, 0.25), (0.172, 0.18)], 32, &|_, _| cap, if lit { 0.5 } else { 0.06 });
+        // a dished thumb mark in the top of the cap
+        open_ring(mb, base + Vec3::Y * 0.222, Vec3::Y, &[(0.0, 0.17), (0.012, 0.15), (0.0, 0.13)], 28, mix(cap, WHITE, 0.25));
         // the LED above the button
         let led = vec3(b.x, STRIP_Y, b.y - 0.95);
         let lc = if lit { rgb(255, 230, 90) } else { rgb(96, 72, 12) };
-        mb.lathe(led, Vec3::Y, &[(0.0, 0.1), (0.04, 0.1), (0.09, 0.07)], 10, &|_, _| lc, if lit { 0.7 } else { 0.0 });
+        open_ring(mb, led, Vec3::Y, &[(0.0, 0.15), (0.045, 0.138), (0.04, 0.108)], 18, rgb(150, 158, 174));
+        mb.lathe(led, Vec3::Y, &[(0.0, 0.1), (0.04, 0.1), (0.075, 0.085), (0.095, 0.055), (0.105, 0.02)], 18, &|_, _| lc, if lit { 0.7 } else { 0.0 });
         if lit {
             mb.puff(led + vec3(0.0, 0.12, 0.0), cr, cu, 0.5, Color::new(1.0, 0.85, 0.3, 0.35));
             mb.puff(base + vec3(0.0, 0.25, 0.0), cr, cu, 0.7, Color::new(1.0, 0.9, 0.4, 0.25));
@@ -727,7 +732,19 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
     mb.soft_shadow(f + vec3(0.05, 0.005, 0.08), Vec3::X, Vec3::Z, 0.62, 0.62, 0.25, 0.4);
     mb.lathe(f, Vec3::Y, &[(0.0, 0.74), (0.06, 0.74), (0.06, 0.66)], 28, &|_, _| shell(10, 12, 20), 0.0);
     mb.lathe(f + vec3(0.0, 0.06, 0.0), Vec3::Y, &[(0.0, 0.64), (0.1, 0.64), (0.1, 0.55)], 28, &|_, _| rgb(236, 190, 40), 0.1);
-    mb.lathe(f + vec3(0.0, 0.1, 0.0), Vec3::Y, &[(0.0, 0.54), (0.08, 0.55), (0.18, 0.5), (0.23, 0.4), (0.25, 0.3)], 28, &|_, _| rgb(214, 34, 28), 0.2);
+    mb.lathe(f + vec3(0.0, 0.1, 0.0), Vec3::Y, &[(0.0, 0.54), (0.08, 0.55), (0.13, 0.535), (0.18, 0.5), (0.21, 0.455), (0.232, 0.39), (0.248, 0.3), (0.256, 0.18)], 40, &|_, _| rgb(214, 34, 28), 0.2);
+    if detail {
+        open_ring(mb, f, Vec3::Y, &[(0.0, 0.86), (0.09, 0.83), (0.11, 0.78), (0.07, 0.745)], 44, rgb(150, 158, 174));
+        for k in 0..40 {
+            let a = k as f32 / 40.0 * TAU;
+            let out = vec3(a.cos(), 0.0, a.sin());
+            mb.cyl(f + out * 0.645 + Vec3::Y * 0.07, f + out * 0.645 + Vec3::Y * 0.17, 0.022, 0.018, 6, rgb(190, 150, 40), 0.1);
+        }
+        for k in 0..4 {
+            let a = k as f32 * PI * 0.5 + PI * 0.25;
+            screw_head(mb, f + vec3(a.cos() * 0.96, 0.0, a.sin() * 0.96), Vec3::Y, 0.075, a * 2.0);
+        }
+    }
 
     // the red display window: bezel, glowing glass, grey ship silhouette
     let (dx, dz) = (s.disp.x, s.disp.y);
@@ -736,6 +753,13 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
     let a1 = Color::new(0.8 * glow, 0.06, 0.05, 1.0);
     let b1 = Color::new(0.4 * glow, 0.02, 0.02, 1.0);
     mb.quad_c([vec3(dx - hw, STRIP_Y + 0.02, dz - hd), vec3(dx + hw, STRIP_Y + 0.02, dz - hd), vec3(dx + hw, STRIP_Y + 0.02, dz + hd), vec3(dx - hw, STRIP_Y + 0.02, dz + hd)], [b1, b1, a1, a1]);
+    for (cx, cz, ax, az) in [(dx, dz - hd - 0.09, hw + 0.18, 0.09), (dx, dz + hd + 0.09, hw + 0.18, 0.09), (dx - hw - 0.09, dz, 0.09, hd), (dx + hw + 0.09, dz, 0.09, hd)] {
+        mb.cuboid(vec3(cx, STRIP_Y + 0.05, cz), vec3(ax, 0.07, az), rgb(122, 130, 146));
+        mb.cuboid(vec3(cx, STRIP_Y + 0.13, cz), vec3(ax - 0.04, 0.012, az - 0.04), rgb(168, 176, 192));
+    }
+    for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        screw_head(mb, vec3(dx + sx * (hw + 0.09), STRIP_Y + 0.145, dz + sz * (hd + 0.09)), Vec3::Y, 0.065, sx * 3.0 + sz);
+    }
     // faint reflection across the glass
     let refl = Color::new(1.0, 0.8, 0.8, 0.10);
     let none = Color::new(1.0, 0.8, 0.8, 0.0);
@@ -747,17 +771,79 @@ fn draw_console(mb: &mut Mb, cam: &Cam, a: &Assets, t: f32, lit_row: Option<usiz
     mb.cuboid(vec3(dx + hw * 0.28, y + 0.05, dz + hd * 0.2), vec3(hw * 0.07, 0.04, hd * 0.22), sil);
     mb.cuboid(vec3(dx - hw * 0.4, y + 0.04, dz + hd * 0.2), vec3(hw * 0.03, 0.03, hd * 0.3), sil);
 
-    // cup holder: a deep ring with a dark floor
-    let (cx, cz) = (-11.9, 2.6);
-    mb.lathe(vec3(cx, STRIP_Y - 0.4, cz), Vec3::Y, &[(0.0, 1.28), (0.9, 1.28), (0.9, 1.05)], 26, &|_, _| shell(18, 26, 50), 0.0);
-    mb.lathe(vec3(cx, STRIP_Y - 0.4, cz), Vec3::Y, &[(0.9, 1.05), (0.0, 1.05)], 26, &|_, _| shell(8, 12, 24), 0.0);
-    mb.disc(vec3(cx, STRIP_Y - 0.38, cz), 1.05, 26, shell(4, 6, 12));
+    draw_compass(mb, t, lit_row, lit_col);
+
+    // speaker slats over the grille, in a metal surround
+    if detail {
+        for k in 0..7 {
+            let z = 1.28 + k as f32 * 0.2;
+            piping(mb, vec3(9.85, STRIP_Y + 0.05, z), vec3(12.8, STRIP_Y + 0.05, z), 0.035, shell(40, 50, 78));
+        }
+        for x in [9.72f32, 11.32, 12.93] {
+            piping(mb, vec3(x, STRIP_Y + 0.08, 1.12), vec3(x, STRIP_Y + 0.08, 2.64), 0.05, rgb(150, 158, 174));
+        }
+    }
 
     // two chunky knobs
     for (kx, kz, ang) in [(9.9, 3.4, 0.6f32), (11.6, 3.4, 2.3)] {
         let k = vec3(kx, STRIP_Y, kz);
-        mb.lathe(k, Vec3::Y, &[(0.0, 0.42), (0.28, 0.4), (0.3, 0.34)], 20, &|_, _| shell(18, 22, 36), 0.0);
-        mb.cuboid(k + vec3(ang.cos() * 0.18, 0.3, ang.sin() * 0.18), vec3(0.04, 0.02, 0.2), rgb(220, 220, 210));
+        open_ring(mb, k, Vec3::Y, &[(0.0, 0.52), (0.05, 0.5), (0.04, 0.44)], 32, rgb(150, 158, 174));
+        mb.lathe(k, Vec3::Y, &[(0.0, 0.42), (0.07, 0.415), (0.27, 0.385), (0.31, 0.36), (0.325, 0.31)], 32, &|_, s| if s % 2 == 0 { shell(18, 22, 36) } else { shell(34, 42, 66) }, 0.0);
+        if detail {
+            for r in 0..28 {
+                let a = r as f32 / 28.0 * TAU;
+                let out = vec3(a.cos(), 0.0, a.sin());
+                mb.cyl(k + out * 0.418 + Vec3::Y * 0.04, k + out * 0.39 + Vec3::Y * 0.28, 0.018, 0.015, 5, shell(46, 56, 84), 0.0);
+            }
+        }
+        mb.lathe(k + Vec3::Y * 0.325, Vec3::Y, &[(0.0, 0.25), (0.025, 0.235), (0.045, 0.16), (0.052, 0.05)], 28, &|_, _| rgb(168, 176, 192), 0.12);
+        let dir = vec3(ang.cos(), 0.0, ang.sin());
+        mb.cyl(k + dir * 0.04 + Vec3::Y * 0.385, k + dir * 0.31 + Vec3::Y * 0.36, 0.028, 0.022, 8, rgb(232, 232, 220), 0.2);
+    }
+}
+
+/// Where the compass sits, at the left end of the console.
+pub const COMPASS: (f32, f32) = (-11.9, 2.6);
+
+/// A brass compass: the card is painted on the console face; bezel, needle and glass are solid.
+/// The needle swings to the bearing of the square being aimed at, and idles near north otherwise.
+fn draw_compass(mb: &mut Mb, t: f32, lit_row: Option<usize>, lit_col: Option<usize>) {
+    let c = vec3(COMPASS.0, STRIP_Y, COMPASS.1);
+    let brass = rgb(198, 158, 76);
+    mb.soft_shadow(c + vec3(0.08, 0.004, 0.12), Vec3::X, Vec3::Z, 1.2, 1.2, 0.3, 0.45);
+    open_ring(mb, c, Vec3::Y, &[(0.0, 1.38), (0.14, 1.34), (0.24, 1.24), (0.22, 1.14), (0.1, 1.08), (0.03, 1.06)], 48, brass);
+    open_ring(mb, c + Vec3::Y * 0.235, Vec3::Y, &[(0.0, 1.23), (0.035, 1.19), (0.0, 1.15)], 48, rgb(240, 208, 132));
+    for k in 0..4 {
+        let a = k as f32 * PI * 0.5 + PI * 0.25;
+        screw_head(mb, c + vec3(a.cos() * 1.34, 0.12, a.sin() * 1.34), Vec3::Y, 0.075, a * 3.0);
+    }
+    let wobble = (t * 0.9).sin() * 0.07 + (t * 2.3).sin() * 0.025;
+    let bearing = match (lit_row, lit_col) {
+        (Some(row), Some(col)) => {
+            let mid = crate::world3d::board() as f32 * 0.5;
+            (col as f32 + 0.5 - mid).atan2(mid - (row as f32 + 0.5)) + wobble * 0.3
+        }
+        _ => wobble,
+    };
+    // bearing 0 points away from the player (north on the card), turning clockwise
+    let dir = vec3(bearing.sin(), 0.0, -bearing.cos());
+    let side = vec3(-dir.z, 0.0, dir.x);
+    let hub = c + Vec3::Y * 0.13;
+    mb.soft_shadow(c + vec3(0.06, 0.006, 0.08) + dir * 0.25, side, dir, 0.1, 0.6, 0.12, 0.35);
+    for (sign, light, dark) in [(1.0f32, rgb(232, 64, 48), rgb(150, 30, 24)), (-1.0, rgb(236, 236, 228), rgb(150, 156, 166))] {
+        let tip = hub + dir * (0.86 * sign);
+        let ridge = hub + Vec3::Y * 0.06;
+        mb.tri_c([tip, hub + side * 0.15, ridge], [light; 3]);
+        mb.tri_c([tip, ridge, hub - side * 0.15], [dark; 3]);
+    }
+    mb.lathe(hub, Vec3::Y, &[(0.0, 0.15), (0.08, 0.13), (0.14, 0.07), (0.16, 0.02)], 20, &|_, _| brass, 0.2);
+    // a soft reflection across the glass
+    let at = |a: f32, r: f32| c + vec3(a.cos() * r, 0.24, a.sin() * r);
+    for k in 0..16 {
+        let (a0, a1) = (PI * 1.02 + k as f32 / 16.0 * PI * 0.5, PI * 1.02 + (k + 1) as f32 / 16.0 * PI * 0.5);
+        let fade = |k: usize| Color::new(1.0, 1.0, 1.0, (k as f32 / 16.0 * PI).sin().max(0.0) * 0.2);
+        mb.tri_c([at(a0, 1.0), at(a1, 1.0), at(a1, 0.8)], [fade(k), fade(k + 1), fade(k + 1)]);
+        mb.tri_c([at(a0, 1.0), at(a1, 0.8), at(a0, 0.8)], [fade(k), fade(k + 1), fade(k)]);
     }
 }
 
@@ -769,7 +855,7 @@ fn draw_lid(mb: &mut Mb, a: &Assets, t: f32, sunk: &[f32], cam: &Cam, detail: bo
     let lp = |lx: f32, s: f32, off: f32| h + x * lx + up * s + n * off;
     let navy = shell(NAVY.0, NAVY.1, NAVY.2);
     // the lid slab, seen from the front and the back
-    obox(mb, lp(0.0, 7.1, -0.4), x, up, n, vec3(13.4, 7.1, 0.4), navy);
+    obox(mb, lp(0.0, 7.07, -0.4), x, up, n, vec3(13.4, 7.07, 0.4), navy);
     // front fascia recess: a darker inner panel
     let face = |x0: f32, x1: f32, s0: f32, s1: f32, off: f32| [lp(x0, s0, off), lp(x1, s0, off), lp(x1, s1, off), lp(x0, s1, off)];
     mb.quad_n(face(-13.0, 13.0, 0.4, 13.8, 0.02), shell(12, 18, 34), 0.0, n);
