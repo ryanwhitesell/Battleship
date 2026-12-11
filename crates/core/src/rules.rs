@@ -109,6 +109,8 @@ impl Weapon {
 pub const UNLIMITED: u8 = 99;
 /// Most ships one fleet may hold.
 pub const MAX_SHIPS: usize = 12;
+/// Every ship type switched on (one bit per `ShipKind`).
+pub const ALL_SHIPS: u8 = 0xFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleSet {
@@ -145,6 +147,8 @@ pub struct RuleSet {
     pub queue: bool,
     /// Arena, turn-based: a captain who dithers this long loses the turn (0 = never).
     pub turn_ms: u64,
+    /// Which ship types may appear in fleets: bit `kind as u8`. The host's choice, in every mode.
+    pub ships: u8,
 }
 
 /// Most captains in an arena.
@@ -178,6 +182,7 @@ impl RuleSet {
             random_place: false,
             queue: true,
             turn_ms: 0,
+            ships: ALL_SHIPS,
         };
         match mode {
             Mode::Classic => classic,
@@ -192,6 +197,20 @@ impl RuleSet {
     /// Rules as a server will accept them from a client: Classic and the other presets keep
     /// their own rules, and custom values are clamped to what the game supports.
     pub fn sanitized(self) -> Self {
+        let mut rules = self.sanitized_mode();
+        rules.ships = if self.ships == 0 { ALL_SHIPS } else { self.ships };
+        // a points game must leave at least one ship that can be bought
+        if rules.budget > 0 && !ShipKind::CATALOG.iter().any(|k| rules.allows(*k) && k.cost() <= rules.budget && k.len() as usize <= rules.cell_limit()) {
+            rules.ships = ALL_SHIPS;
+        }
+        rules
+    }
+
+    pub fn allows(&self, kind: ShipKind) -> bool {
+        self.ships & (1 << kind as u8) != 0
+    }
+
+    fn sanitized_mode(self) -> Self {
         if self.mode == Mode::Arena {
             let base = Self::for_mode(Mode::Arena);
             let players = self.players.clamp(2, MAX_PLAYERS);
@@ -231,11 +250,33 @@ impl RuleSet {
         if self.mode == Mode::Arena {
             return self.arena_fleet();
         }
-        match self.board {
+        let usual = match self.board {
             i8::MIN..=8 => vec![Battleship, Cruiser, Patrol, Tug],
             9..=11 => ShipKind::CLASSIC.to_vec(),
             12..=13 => vec![Carrier, Battleship, Cruiser, Cruiser, Submarine, Destroyer, Destroyer],
             _ => vec![Dreadnought, Carrier, Battleship, Battleship, Cruiser, Submarine, Destroyer, Patrol, Tug],
+        };
+        let kept: Vec<ShipKind> = usual.iter().copied().filter(|k| self.allows(*k)).collect();
+        if !kept.is_empty() {
+            return kept;
+        }
+        // none of the usual ships are switched on: one of each type that is, as far as they fit
+        let mut cells = 0;
+        let stand_ins: Vec<ShipKind> = ShipKind::CATALOG
+            .iter()
+            .copied()
+            .filter(|k| {
+                let fits = self.allows(*k) && k.len() as i8 <= self.board && cells + k.len() as usize <= self.cell_limit();
+                if fits {
+                    cells += k.len() as usize;
+                }
+                fits
+            })
+            .collect();
+        if stand_ins.is_empty() {
+            usual
+        } else {
+            stand_ins
         }
     }
 
@@ -246,13 +287,18 @@ impl RuleSet {
         let n = self.players.clamp(2, MAX_PLAYERS) as usize;
         let (zw, zh) = (0..n).map(|i| self.zone(i)).fold((i8::MAX, i8::MAX), |(w, h), z| (w.min(z.2), h.min(z.3)));
         for fleet in ARENA_FLEETS {
+            let fleet: Vec<ShipKind> = fleet.iter().copied().filter(|k| self.allows(*k)).collect();
             let cells: usize = fleet.iter().map(|k| k.len() as usize).sum();
             let longest = fleet.iter().map(|k| k.len() as i8).max().unwrap_or(1);
-            if cells * 10 <= area * 4 / n && cells * 2 <= zw as usize * zh as usize && longest <= zw.min(zh) && fleet.len() <= zh.max(zw) as usize {
-                return fleet.to_vec();
+            if !fleet.is_empty() && cells * 10 <= area * 4 / n && cells * 2 <= zw as usize * zh as usize && longest <= zw.min(zh) && fleet.len() <= zh.max(zw) as usize {
+                return fleet;
             }
         }
-        ARENA_FLEETS[4].to_vec()
+        // otherwise the smallest type that is switched on, if it fits a zone
+        match ShipKind::CATALOG.iter().rev().find(|k| self.allows(**k)) {
+            Some(k) if k.len() as i8 <= zw.min(zh) => vec![*k],
+            _ => ARENA_FLEETS[4].to_vec(),
+        }
     }
 
     /// The deployment zone of captain `slot`: (x, y, width, height).
@@ -286,6 +332,9 @@ impl RuleSet {
         }
         if kinds.len() > MAX_SHIPS {
             return Err("too many ships");
+        }
+        if !kinds.iter().all(|k| self.allows(*k)) {
+            return Err("that ship type is switched off");
         }
         if kinds.iter().map(|k| k.cost()).sum::<u16>() > self.budget {
             return Err("over the points budget");

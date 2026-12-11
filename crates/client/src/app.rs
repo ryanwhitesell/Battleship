@@ -10,7 +10,7 @@ use crate::console::{self, Assets};
 use crate::world3d::{self, Cam, Fx3, Mb, Side, View};
 use battleship_core::{
     AllyShip, ArenaCell, ClientMsg, Coord, Dir, Fleet, MoveAction, Mode, Orient, Phase, Placement, RoomInfo, RosterEntry, RuleSet, Rng,
-    ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon, MAX_BOARD, MAX_SHIPS, MIN_BOARD, UNLIMITED,
+    ServerMsg, ServerPacket, ShipKind, ShipReveal, ShipView, Weapon, ALL_SHIPS, MAX_BOARD, MAX_SHIPS, MIN_BOARD, UNLIMITED,
 };
 use macroquad::prelude::*;
 use macroquad::rand::gen_range;
@@ -26,6 +26,7 @@ enum Scene {
     Join,
     Backgrounds,
     Settings,
+    ShipTypes,
     Connecting,
     Match,
 }
@@ -319,6 +320,8 @@ pub struct App {
     realistic: bool,
     direct: bool,
     queueing: bool,
+    /// Ship types allowed in games this player hosts, as `RuleSet::ships`.
+    ships: u8,
     settings_open: bool,
     // user camera
     zoom: f32,
@@ -400,6 +403,7 @@ impl App {
             realistic: net::store_get(net::KEY_COMIC).map(|v| v == 0).unwrap_or(true),
             direct: net::store_get(net::KEY_DIRECT).map(|v| v != 0).unwrap_or(false),
             queueing: net::store_get(net::KEY_QUEUE).map(|v| v != 0).unwrap_or(true),
+            ships: net::store_get(net::KEY_SHIPS).map(|v| v as u8).filter(|v| *v != 0).unwrap_or(ALL_SHIPS),
             settings_open: false,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -512,6 +516,7 @@ impl App {
             Scene::Join => self.join(&th),
             Scene::Backgrounds => self.backgrounds(&th),
             Scene::Settings => self.settings_scene(&th),
+            Scene::ShipTypes => self.ship_types(&th),
             Scene::Connecting => self.connecting(&th),
             Scene::Match => self.match_scene(&th),
         }
@@ -638,7 +643,8 @@ impl App {
         let (full, left) = (w, x);
         let w = if two { (full - gap) / 2.0 } else { full };
         let mut y = y0;
-        let rows: [(&str, &str, bool, &str, &str); 9] = [
+        let types = format!("{} OF {}", self.ships.count_ones(), ShipKind::CATALOG.len());
+        let rows: [(&str, &str, bool, &str, &str); 10] = [
             ("Board", "Talking Battleship console, or open sea", self.console, "CONSOLE", "SEA"),
             ("Sound", "Sound effects", self.audio.enabled, "ON", "OFF"),
             ("Grid lines", "Targeting grid projected onto the water", self.grid, "ON", "OFF"),
@@ -648,8 +654,11 @@ impl App {
             ("Graphics detail", "LOW: simpler ships and boards for slower tablets", self.detail, "HIGH", "LOW"),
             ("Board skin", "Case, tape, water and grid colors", true, scheme::name(), ""),
             ("Ship skin", "Paint job for the fleets", true, scheme::SHIP_SKINS[scheme::ship()], ""),
+            ("Ship types", "Choose which ships join the fleets", true, &types, ""),
         ];
-        for (i, (name, desc, on, t_on, t_off)) in rows.iter().enumerate() {
+        // ship types only shape new games, so the in-match list leaves them out
+        let shown = if self.scene == Scene::Settings { 10 } else { 9 };
+        for (i, (name, desc, on, t_on, t_off)) in rows.iter().take(shown).enumerate() {
             let (x, row) = if two { (left + (i / 5) as f32 * (w + gap), i % 5) } else { (left, i) };
             y = y0 + row as f32 * (row_h + 7.0 * k);
             panel(x, y, w, row_h, 12.0);
@@ -665,7 +674,12 @@ impl App {
             let r = Rect::new(x + w - bw - 12.0 * k, y + row_h * 0.15, bw, row_h * 0.7);
             let fill = if *on { rgb(30, 140, 80) } else { rgb(90, 96, 108) };
             if button(&inp, r, if *on { t_on } else { t_off }, true, &Btn { fill, text: WHITE }, r.h * 0.42) {
-                self.toggle_setting(i);
+                if i == 9 {
+                    self.audio.play(Sfx::Tap);
+                    self.scene = Scene::ShipTypes;
+                } else {
+                    self.toggle_setting(i);
+                }
             }
                     }
         y
@@ -722,13 +736,63 @@ impl App {
         text_c("Settings", w / 2.0, h * 0.09, 40.0 * k, th.text);
         let two = w > h;
         let pw = if two { (w * 0.95).min(1080.0 * k) } else { (w * 0.92).min(640.0 * k) };
-        let row_h = ((h * 0.62) / if two { 5.8 } else { 10.2 }).clamp(34.0, 80.0 * k);
+        let row_h = ((h * 0.62) / if two { 5.8 } else { 11.2 }).clamp(34.0, 80.0 * k);
         let x = (w - pw) / 2.0;
         self.settings_rows(th, x, h * 0.17, pw, row_h);
         let bh = (h * 0.08).clamp(46.0, 66.0 * k);
         if button(&self.inp, Rect::new((w - pw * 0.5) / 2.0, h - bh - 18.0 * k, pw * 0.5, bh), "Back", true, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.42) {
             self.audio.play(Sfx::Tap);
             self.scene = Scene::Menu;
+        }
+    }
+
+    /// One switch per ship type.
+    fn ship_types(&mut self, th: &Theme) {
+        let (w, h) = (screen_width(), screen_height());
+        let k = ui_k();
+        let inp = self.inp;
+        text_c("Ship types", w / 2.0, h * 0.07, 36.0 * k, th.text);
+        text_c("For games you host or play against the computer", w / 2.0, h * 0.07 + 30.0 * k, (18.0 * k).min(w * 0.036), th.dim);
+        let pw = (w * 0.94).min(640.0 * k);
+        let x = (w - pw) / 2.0;
+        let rh = ((h * 0.66) / ShipKind::CATALOG.len() as f32 - 6.0).min(66.0 * k);
+        let mut flip = None;
+        for (i, kind) in ShipKind::CATALOG.iter().enumerate() {
+            let y = h * 0.16 + i as f32 * (rh + 6.0);
+            let on = self.ships & (1 << *kind as u8) != 0;
+            panel(x, y, pw, rh, 10.0);
+            text_l(kind.name(), x + 14.0, y + rh * 0.5, (rh * 0.42).min(22.0 * k), if on { th.text } else { th.dim });
+            let ps = (rh * 0.34).min(pw * 0.032);
+            pips(x + pw * 0.43, y + rh * 0.5 - ps * 0.5, kind.len(), ps, on);
+            let bw = (pw * 0.2).max(80.0);
+            let r = Rect::new(x + pw - bw - 8.0, y + 5.0, bw, rh - 10.0);
+            let fill = if on { rgb(30, 140, 80) } else { rgb(90, 96, 108) };
+            if button(&inp, r, if on { "ON" } else { "OFF" }, true, &Btn { fill, text: WHITE }, r.h * 0.46) {
+                flip = Some(*kind);
+            }
+        }
+        let bh = (h * 0.08).clamp(44.0, 60.0 * k);
+        let by = h - bh - 14.0;
+        let mut next = self.ships;
+        if let Some(kind) = flip {
+            self.audio.play(Sfx::Tap);
+            next ^= 1 << kind as u8;
+            if next == 0 {
+                next = self.ships;
+                self.toast = Some(("Keep at least one ship type on".to_string(), self.time));
+            }
+        }
+        if button(&inp, Rect::new(x, by, pw * 0.48, bh), "All on", self.ships != ALL_SHIPS, &Btn { fill: rgb(48, 74, 110), text: WHITE }, bh * 0.4) {
+            self.audio.play(Sfx::Tap);
+            next = ALL_SHIPS;
+        }
+        if next != self.ships {
+            self.ships = next;
+            net::store_set(net::KEY_SHIPS, next as i32);
+        }
+        if button(&inp, Rect::new(x + pw * 0.52, by, pw * 0.48, bh), "Back", true, &Btn { fill: rgb(60, 70, 84), text: WHITE }, bh * 0.4) {
+            self.audio.play(Sfx::Tap);
+            self.scene = Scene::Settings;
         }
     }
 
@@ -969,7 +1033,11 @@ impl App {
         }
     }
 
-    fn begin(&mut self, msg: ClientMsg) {
+    fn begin(&mut self, mut msg: ClientMsg) {
+        // whatever the mode, a room is opened with this player's ship types
+        if let ClientMsg::CreateRoom { rules, .. } = &mut msg {
+            rules.ships = self.ships;
+        }
         net::connect();
         net::send(&msg);
         self.conn_active = true;
@@ -2050,7 +2118,7 @@ impl App {
         let x = (w - pw) / 2.0;
         let rh = (h * 0.64) / ShipKind::CATALOG.len() as f32 - 6.0;
         let style = Btn { fill: rgb(48, 74, 110), text: WHITE };
-        for (i, kind) in ShipKind::CATALOG.iter().enumerate() {
+        for (i, kind) in ShipKind::CATALOG.iter().filter(|s| rules.allows(**s)).enumerate() {
             let y = h * 0.165 + i as f32 * (rh + 6.0);
             panel(x, y, pw, rh, 10.0);
             text_l(kind.name(), x + 12.0, y + rh * 0.34, (rh * 0.4).min(22.0 * k), WHITE);

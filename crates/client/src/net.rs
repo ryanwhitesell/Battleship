@@ -92,6 +92,7 @@ pub const KEY_BOARD: i32 = 7;
 pub const KEY_DETAIL: i32 = 8;
 pub const KEY_SCHEME: i32 = 9;
 pub const KEY_SKIN: i32 = 10;
+pub const KEY_SHIPS: i32 = 11;
 
 pub fn store_get(key: i32) -> Option<i32> {
     let v = unsafe { sys::bs_store_get(key) };

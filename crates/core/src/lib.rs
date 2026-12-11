@@ -21,6 +21,6 @@ pub use proto::{
     ShipReveal, ShipView,
 };
 pub use rng::Rng;
-pub use rules::{Mode, RuleSet, Weapon, MAX_PLAYERS, MAX_SHIPS, UNLIMITED};
+pub use rules::{Mode, RuleSet, Weapon, ALL_SHIPS, MAX_PLAYERS, MAX_SHIPS, UNLIMITED};
 pub use session::{Out, Session};
 pub use ship::{Ship, ShipKind};

@@ -87,6 +87,7 @@ impl Fleet {
             let options: Vec<ShipKind> = ShipKind::CATALOG
                 .iter()
                 .copied()
+                .filter(|k| rules.allows(*k))
                 .filter(|k| spent + k.cost() <= rules.budget && cells + k.len() as usize <= rules.cell_limit())
                 // no more than two of any one class, so random fleets stay varied
                 .filter(|k| kinds.iter().filter(|x| *x == k).count() < 2)
@@ -345,5 +346,60 @@ mod tests {
         // Carrier at row 0, rotating vertical would hit ships on rows 2,4...
         assert!(f.try_move(0, MoveAction::Rotate).is_err());
         assert!(f.try_move(0, MoveAction::Shift(Dir::Right)).is_ok());
+    }
+
+    #[test]
+    fn switched_off_ship_types_stay_out_of_every_fleet() {
+        let without = |mode, off: &[ShipKind]| {
+            let mut r = RuleSet::for_mode(mode);
+            for k in off {
+                r.ships &= !(1 << *k as u8);
+            }
+            r.sanitized()
+        };
+        let off = [ShipKind::Carrier, ShipKind::Tug];
+        for mode in [Mode::Classic, Mode::Kids, Mode::Tactics, Mode::Chaos, Mode::Custom, Mode::Arena] {
+            let r = without(mode, &off);
+            let fleet = r.standard_fleet();
+            assert!(!fleet.is_empty() && fleet.iter().all(|k| !off.contains(k)), "{mode:?} {fleet:?}");
+        }
+        // a preset left with none of its usual ships still gets something that fits
+        let r = without(Mode::Kids, &[ShipKind::Battleship, ShipKind::Cruiser, ShipKind::Patrol, ShipKind::Tug]);
+        assert!(!r.standard_fleet().is_empty() && r.standard_fleet().iter().all(|k| r.allows(*k)));
+        // points games refuse a switched-off type and never build one at random
+        let mut custom = without(Mode::Custom, &off);
+        custom.budget = 40;
+        assert!(custom.check_fleet(&[ShipKind::Carrier]).is_err());
+        let mut rng = crate::rng::Rng::new(7);
+        for _ in 0..50 {
+            assert!(Fleet::random_kinds(&mut rng, &custom).iter().all(|k| !off.contains(k)));
+        }
+        // nothing switched on means everything is
+        let mut none = RuleSet::for_mode(Mode::Classic);
+        none.ships = 0;
+        assert_eq!(none.sanitized(), RuleSet::for_mode(Mode::Classic));
+    }
+
+    #[test]
+    fn any_single_ship_type_can_still_be_deployed() {
+        let mut rng = crate::rng::Rng::new(11);
+        for only in ShipKind::CATALOG {
+            for mode in [Mode::Classic, Mode::Kids, Mode::Tactics, Mode::Chaos, Mode::Custom, Mode::Arena] {
+                let mut r = RuleSet::for_mode(mode);
+                r.ships = 1 << only as u8;
+                let r = r.sanitized();
+                let fleet = r.standard_fleet();
+                assert!(!fleet.is_empty(), "{mode:?} {only:?}");
+                if mode == Mode::Arena {
+                    for slot in 0..r.players as usize {
+                        let zone = r.zone(slot);
+                        let placed = Fleet::scatter_in(&mut rng, &fleet, r.board, zone, &Default::default());
+                        assert!(placed.is_some(), "{mode:?} {only:?} zone {zone:?}");
+                    }
+                } else {
+                    assert_eq!(Fleet::scatter(&mut rng, &fleet, r.board).ships.len(), fleet.len());
+                }
+            }
+        }
     }
 }
